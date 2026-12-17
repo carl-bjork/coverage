@@ -1,0 +1,23 @@
+{
+  "room": { "length": 30.0, "width": 15.0, "height": 10.0 },
+  "title": "Alternativ A: 2 högtalare per kortsida (4 st totalt)",
+  "listener_height": 1.5,
+  "audience_area": { "x": [2.0, 28.0], "y": [0.0, 15.0] },
+  "grid_step": 0.5,
+  "target_spl_db": 85.0,
+  "color_range_db": [70.0, 100.0],
+  "calibrate_avg_db": 85.0,
+  "amp_power_w": 25.0,
+  "auto_aim": {
+    "enabled": true,
+    "pitch_min_deg": 0.0,
+    "pitch_max_deg": 45.0,
+    "pitch_step_deg": 1.0
+  },
+  "speakers": [
+    { "name": "W1", "model": "C5215-W MKIII", "position": [0.5, 3.75, 7.0],  "yaw_deg": 0.0,   "pitch_deg": 25.0 },
+    { "name": "W2", "model": "C5215-W MKIII", "position": [0.5, 11.25, 7.0], "yaw_deg": 0.0,   "pitch_deg": 25.0 },
+    { "name": "E1", "model": "C5215-W MKIII", "position": [29.5, 3.75, 7.0], "yaw_deg": 180.0, "pitch_deg": 25.0 },
+    { "name": "E2", "model": "C5215-W MKIII", "position": [29.5, 11.25, 7.0],"yaw_deg": 180.0, "pitch_deg": 25.0 }
+  ]
+}
