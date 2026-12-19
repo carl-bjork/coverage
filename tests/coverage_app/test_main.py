@@ -196,13 +196,52 @@ async def test_save_refuses_dangling_model_reference(user: User, tmp_path: Path)
 
 
 @pytest.mark.anyio
-async def test_outdoor_venue_toggle_and_save(user: User, tmp_path: Path) -> None:
+async def test_outdoor_toggle_preserves_polygon_and_height(user: User, tmp_path: Path) -> None:
+    """Toggling outdoor is non-destructive: the indoor design survives round trips."""
     await user.open("/")
     user.find("New Project").click()
     await user.should_see("Venue polygon")
     user.find("Outdoor venue").click()
-    await user.should_not_see("Venue polygon")
+    # the polygon editor stays visible with the preserved points
+    await user.should_see("Venue polygon")
+    await user.should_see("Clear polygon and height")
+    user.find("Outdoor venue").click()  # back to indoor
+    await user.should_not_see("Clear polygon and height")
 
+    # saving indoors proves the original polygon and height survived the toggles
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    set_value(user.find(marker="file-dialog-name"), "indoor.json")
+    user.find(marker="file-dialog-confirm").click()
+    saved = load_project(tmp_path / "indoor.json")
+    assert saved.venue.outdoor is False
+    assert len(saved.venue.polygon) == 4
+    assert saved.venue.height_m == 6.0
+
+
+@pytest.mark.anyio
+async def test_outdoor_save_requires_explicit_clearing(user: User, tmp_path: Path) -> None:
+    """Outdoor + preserved indoor design in memory: save refuses until cleared explicitly."""
+    await user.open("/")
+    user.find("New Project").click()
+    user.find("Outdoor venue").click()
+    await user.should_see("Clear polygon and height")
+
+    # save with the preserved polygon/height in memory -> refused, nothing written
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    set_value(user.find(marker="file-dialog-name"), "outdoor.json")
+    user.find(marker="file-dialog-confirm").click()
+    assert any("outdoor Venue" in message for message in user.notify.messages)
+    assert not (tmp_path / "outdoor.json").exists()
+
+    # explicit user action clears polygon + height, then the save succeeds
+    user.find(marker="venue-clear-outdoor").click()
+    await user.should_not_see("Clear polygon and height")
     user.find(marker="toolbar-save").click()
     await user.should_see("Save Project As")
     set_value(user.find(marker="file-dialog-path"), str(tmp_path))

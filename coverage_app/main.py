@@ -122,24 +122,35 @@ class ProjectPage:
             ui.label("Venue").classes("text-h6")
             ui.checkbox(
                 "Outdoor venue (no polygon — unbounded ground plane)", value=venue.outdoor
-            ).bind_value(venue, "outdoor").on_value_change(lambda _: self._on_outdoor_toggle(venue))
+            ).bind_value(venue, "outdoor").on_value_change(lambda _: self._render_editor())
             ui.number("Ear height (m)", value=venue.ear_height_m, min=0.0, step=0.1).bind_value(
                 venue, "ear_height_m"
             )
             ui.number("Height (m, indoor)", value=venue.height_m, min=0.0, step=0.5).props(
                 "clearable"
             ).bind_value(venue, "height_m")
+            self._render_polygon(venue, "polygon", "Venue polygon (plan view, m)")
             if venue.outdoor:
-                ui.label("Outdoor venue: no polygon, no height.").classes("text-caption")
-            else:
-                self._render_polygon(venue, "polygon", "Venue polygon (plan view, m)")
+                if venue.polygon or venue.height_m is not None:
+                    # Toggling outdoor is non-destructive: the indoor design stays in
+                    # memory, but an outdoor Project file must have an empty polygon
+                    # and null height — saving is refused until the user clears them
+                    # explicitly (or switches back to indoor).
+                    ui.label(
+                        "Outdoor Venue files must have an empty polygon and null height. "
+                        "The indoor design is preserved in memory across toggles but not saved."
+                    ).classes("text-caption")
+                    ui.button(
+                        "Clear polygon and height",
+                        on_click=lambda _: self._clear_outdoor_venue_data(venue),
+                    ).mark("venue-clear-outdoor")
+                else:
+                    ui.label("Outdoor venue: no polygon, no height.").classes("text-caption")
 
-    def _on_outdoor_toggle(self, venue: Venue) -> None:
-        # An outdoor Venue has no polygon and no height (schema rule); switching
-        # to outdoor drops them so the Project stays valid.
-        if venue.outdoor:
-            venue.polygon.clear()
-            venue.height_m = None
+    def _clear_outdoor_venue_data(self, venue: Venue) -> None:
+        """Explicit user action: drop polygon points and height (required to save outdoors)."""
+        venue.polygon.clear()
+        venue.height_m = None
         self._render_editor()
 
     def _render_audience(self, audience: Audience) -> None:
