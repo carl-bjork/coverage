@@ -16,8 +16,7 @@ the CLI is being retired). Solo project (Carl). Python 3.13, uv.
 
 The executable truth for tool mechanics lives in `pyproject.toml` and
 `.pre-commit-config.yaml`; this section is the agreement and the reasons
-behind it. Legacy files are temporarily excluded from the ruff/mypy hooks
-until ticket 01 reformats them.
+behind it.
 
 - **Gate before commit.** The pre-commit framework runs ruff check --fix,
   ruff format, mypy, and pytest; any failure blocks the commit. There is no

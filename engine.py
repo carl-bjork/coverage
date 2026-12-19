@@ -358,6 +358,13 @@ def build_grid(room, step):
     return xs, ys
 
 
+def listener_grid_distances(xs, ys, listener_z, position):
+    """Distance (m) from a source position to every listener-plane grid point."""
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    pos = np.asarray(position, dtype=float)
+    return np.sqrt((gx - pos[0]) ** 2 + (gy - pos[1]) ** 2 + (listener_z - pos[2]) ** 2)
+
+
 def speaker_spl_map(
     speaker, preset, xs, ys, listener_z, amp_power_w, freq_hz=None, weighting=None, air_db_per_m=0.0
 ):
@@ -443,9 +450,7 @@ def speaker_pressure_map(
         weighting,
         air_db_per_m=air_db_per_m,
     )
-    pos = np.array(speaker["position"], dtype=float)
-    gx, gy = np.meshgrid(xs, ys, indexing="xy")
-    r = np.sqrt((gx - pos[0]) ** 2 + (gy - pos[1]) ** 2 + (listener_z - pos[2]) ** 2)
+    r = listener_grid_distances(xs, ys, listener_z, speaker["position"])
     phase = -2.0 * math.pi * freq_hz * r / SPEED_OF_SOUND
     amp = 10.0 ** (spl / 20.0)
     return amp * np.exp(1j * phase)
@@ -537,10 +542,8 @@ def per_speaker_stats(
     level against the broadband continuous max would be meaningless.
     """
     stats = []
-    gx, gy = np.meshgrid(xs, ys, indexing="xy")
     for sp, preset, m in zip(speakers, presets, maps, strict=True):
-        pos = np.array(sp["position"], dtype=float)
-        r = np.sqrt((gx - pos[0]) ** 2 + (gy - pos[1]) ** 2 + (listener_z - pos[2]) ** 2)
+        r = listener_grid_distances(xs, ys, listener_z, sp["position"])
         driven_1m = (
             sensitivity_at(preset, freq_hz)
             + weighting_db(freq_hz, weighting)
@@ -1016,10 +1019,8 @@ def run(config, outdir, auto_aim=True, make_png=True, quiet=False):
     air = config.get("air_absorption_db_per_m", 0.0)
 
     # Near-field caution (WI-13): the inverse-square model is invalid close in
-    gx, gy = np.meshgrid(xs, ys, indexing="xy")
     for sp in speakers:
-        pos = np.array(sp["position"], dtype=float)
-        r = np.sqrt((gx - pos[0]) ** 2 + (gy - pos[1]) ** 2 + (listener_z - pos[2]) ** 2)
+        r = listener_grid_distances(xs, ys, listener_z, sp["position"])
         if r.min() < NEAR_FIELD_WARN_M and not quiet:
             print(
                 f"WARNING: grid points as close as {r.min():.2f} m to speaker "
@@ -1223,7 +1224,12 @@ def write_band_chart(results, target_db, path):
     plt.close(fig)
 
 
-def run_bands(config, outdir, bands, auto_aim=True, make_png=True):
+def run_bands(config, outdir, bands, auto_aim=True, make_png=True, quiet=False):
+    """Sweep frequency bands, writing per-band results plus a summary CSV/chart.
+
+    With quiet=True (app use) nothing is printed; the default False keeps the
+    CLI output unchanged, mirroring run().
+    """
     results = []
     for f in bands:
         cfg = copy.deepcopy(config)  # shallow copy would share the speakers list (WI-06)
@@ -1233,10 +1239,11 @@ def run_bands(config, outdir, bands, auto_aim=True, make_png=True):
         res["freq_hz"] = f
         results.append(res)
         m = res["metrics"]
-        print(
-            f"  {f:>6.0f} Hz: drive {res['amp_power_w']:6.1f} W/box | min {m['min_db']:5.1f} | "
-            f"max {m['max_db']:5.1f} | coverage {m['coverage_pct']:5.1f}%"
-        )
+        if not quiet:
+            print(
+                f"  {f:>6.0f} Hz: drive {res['amp_power_w']:6.1f} W/box | min {m['min_db']:5.1f} | "
+                f"max {m['max_db']:5.1f} | coverage {m['coverage_pct']:5.1f}%"
+            )
     csv_path = os.path.join(outdir, "bands_summary.csv")
     with open(csv_path, "w", newline="") as fh:
         w = csv.writer(fh)
@@ -1266,5 +1273,6 @@ def run_bands(config, outdir, bands, auto_aim=True, make_png=True):
             )
     chart_path = os.path.join(outdir, "bands_overview.png")
     write_band_chart(results, config.get("target_spl_db", 85.0), chart_path)
-    print(f"\nWrote: {csv_path}, {chart_path} (+ per-band folders band_*hz/)")
+    if not quiet:
+        print(f"\nWrote: {csv_path}, {chart_path} (+ per-band folders band_*hz/)")
     return results
