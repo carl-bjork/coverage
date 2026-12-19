@@ -1,0 +1,580 @@
+"""Hybrid floor-plan editor (ticket 03; validated design: spec ticket 10, variant D).
+
+Geometric editing of a Variant on an SVG canvas (ui.interactive_image) with
+numeric rows below it, in two-way live sync: direct manipulation for rough
+planning (drag Sources to move, drag aim tips to rotate, click vertices to
+draw polygons), numeric rows for precision (x/y at 0.01 m steps, yaw at 1°
+steps). No simulation yet (ticket 04).
+
+The editor writes directly into the Project dataclasses, so the form-based
+editing on the same page and the Project file I/O keep working unchanged.
+After every discrete edit it invokes on_commit so the page can rebuild its
+form widgets; the page calls refresh_from_project() when form widgets edit
+geometry, keeping both editing surfaces consistent. All pure geometry and
+SVG building lives in floorplan.py.
+
+Interaction model (validated in the throwaway prototype, rewritten here
+against the real Project schema):
+- Toolbar modes: Select / Draw Venue / Draw Audience / Place Source.
+- Select mode: mousedown on a marker selects and starts a drag; dragging the
+  body moves the Source, dragging the aim tip rotates its Aim (yaw); numbers
+  in the rows follow live during the drag; mouseup commits the edit.
+- Draw modes: each canvas click appends a vertex; Close polygon (>= 3 points)
+  replaces the Venue respectively Audience polygon. The canvas transform is
+  frozen while drawing so the ground plane does not shift under the cursor.
+- Place Source mode: a canvas click appends a point Source to the current
+  Variant (Model = first preset library entry, same default as the form).
+- The outdoor checkbox mirrors the ticket-02 non-destructive semantics: it
+  never clears the polygon/height; saving outdoors with preserved indoor
+  geometry is refused by the Project validation until the user clears it
+  explicitly in the Venue form.
+
+Vocabulary per GLOSSARY.md: Project, Variant, Venue, Audience, Source, Model,
+Aim.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from nicegui import ui
+from nicegui.events import MouseEventArguments
+
+from .floorplan import (
+    COLOR_SOURCE,
+    COLOR_SOURCE_SELECTED,
+    CanvasTransform,
+    background_data_uri,
+    build_overlay_svg,
+    compute_transform,
+    hit_aim_tip,
+    nearest_source,
+    yaw_deg_to,
+)
+from .models import PresetLibrary
+from .project import Aim, Point, Position, Project, Source, Variant
+
+log = logging.getLogger(__name__)
+
+Mode = Literal["select", "draw_venue", "draw_audience", "add"]
+DRAW_MODES: tuple[Mode, ...] = ("draw_venue", "draw_audience")
+
+MODE_LABELS: dict[Mode, str] = {
+    "select": "Select",
+    "draw_venue": "Draw Venue",
+    "draw_audience": "Draw Audience",
+    "add": "Place Source",
+}
+MODE_HINTS: dict[Mode, str] = {
+    "select": "Select mode: drag a Source to move it, drag its aim tip to rotate. "
+    "Click empty canvas to deselect.",
+    "draw_venue": "Draw Venue mode: click to add polygon vertices, then Close polygon "
+    "(at least 3). Leaving the mode discards unfinished points.",
+    "draw_audience": "Draw Audience mode: click to add polygon vertices, then Close polygon "
+    "(at least 3). The Audience is Project-level, shared by all Variants.",
+    "add": "Place Source mode: click the canvas to place a Source of the current Variant.",
+}
+OUTDOOR_HINT = (
+    "Outdoor mode: no Venue polygon. The indoor design stays in memory across "
+    "toggles; clear it explicitly in the Venue form below to save outdoors."
+)
+DEFAULT_SOURCE_Z_M = 6.0  # same default as the form's Add Source button (main.py)
+
+
+@dataclass
+class _SourceRow:
+    """The widgets of one numeric row below the canvas."""
+
+    source: Source
+    name_button: ui.button
+    x_input: ui.number
+    y_input: ui.number
+    yaw_input: ui.number
+
+
+class FloorPlanEditor:
+    """The hybrid canvas + numeric-rows editor for one Project."""
+
+    def __init__(self, library: PresetLibrary, on_commit: Callable[[], None]) -> None:
+        self._library = library
+        self._on_commit = on_commit
+        self._project: Project | None = None
+        self._variant: Variant | None = None
+        self._mode: Mode = "select"
+        self._draw_points: list[Point] = []
+        self._selected: Source | None = None
+        self._drag: tuple[Literal["move", "aim"], Source] | None = None
+        self._drag_moved = False
+        self._updating = False  # guard against widget-update loops
+        self._transform: CanvasTransform | None = None
+        self._root: ui.card | None = None
+        self._canvas_box: ui.column | None = None
+        self._canvas: ui.interactive_image | None = None
+        self._rows_box: ui.column | None = None
+        self._rows: list[_SourceRow] = []
+        self._mode_buttons: dict[Mode, ui.button] = {}
+        self._close_button: ui.button | None = None
+        self._hint: ui.label | None = None
+
+    # -- public read-only state (used by tests and later tickets) --------------
+
+    @property
+    def transform(self) -> CanvasTransform | None:
+        """The current world<->pixel mapping of the canvas (None before first build)."""
+        return self._transform
+
+    @property
+    def mode(self) -> Mode:
+        return self._mode
+
+    @property
+    def selected_source(self) -> Source | None:
+        return self._selected
+
+    # -- building ---------------------------------------------------------------
+
+    def build(self, project: Project) -> None:
+        """Build the editor card for project (the page calls this on open/new/re-render)."""
+        if project is not self._project:
+            # a different Project was opened: drop transient editing state
+            self._mode = "select"
+            self._draw_points = []
+            self._selected = None
+            self._drag = None
+        self._project = project
+        if project.venue.outdoor and self._mode == "draw_venue":
+            self._mode = "select"
+            self._draw_points = []
+        if not any(v is self._variant for v in project.variants):
+            self._variant = project.variants[0]
+        variant = self._variant
+        assert variant is not None  # set above
+        if self._selected is not None and not any(s is self._selected for s in variant.sources):
+            self._selected = None
+        self._drag = None
+        self._canvas = None
+        self._root = ui.card().classes("w-full")
+        with self._root:
+            self._build_content()
+
+    def _build_content(self) -> None:
+        project = self._project
+        variant = self._variant
+        assert project is not None and variant is not None
+        ui.label("Floor-plan editor").classes("text-h6")
+        ui.label(
+            "Hybrid editor: drag on the canvas for rough placement, dial in exact "
+            "x/y/yaw in the rows below. Canvas and rows stay in sync; all edits go "
+            "into the Project and are written with Save."
+        ).classes("text-caption")
+        with ui.row().style("gap:14px;align-items:flex-start"):
+            with ui.column().style("width:180px;gap:6px"):
+                ui.select(
+                    {v.name: v.name for v in project.variants},
+                    label="Variant",
+                    value=variant.name,
+                    on_change=lambda e: self._switch_variant(str(e.value)),
+                ).props("dense").mark("fp-variant")
+                self._mode_buttons = {}
+                for mode in MODE_LABELS:
+                    self._mode_buttons[mode] = (
+                        ui.button(
+                            MODE_LABELS[mode],
+                            on_click=lambda _, m=mode: self._set_mode(m),
+                        )
+                        .props("dense")
+                        .mark(f"fp-mode-{mode.replace('_', '-')}")
+                    )
+                self._close_button = (
+                    ui.button("Close polygon", on_click=lambda _: self._close_polygon())
+                    .props("dense")
+                    .mark("fp-close-polygon")
+                )
+                ui.checkbox(
+                    "Outdoor mode (no Venue polygon)",
+                    value=project.venue.outdoor,
+                    on_change=lambda e: self._toggle_outdoor(bool(e.value)),
+                ).props("dense").mark("fp-outdoor")
+                self._hint = ui.label("").classes("text-caption").style("max-width:170px")
+            self._canvas_box = ui.column()
+        self._rows_box = ui.column().classes("w-full").style("gap:4px")
+        self._build_rows()
+        self._refresh_mode_buttons()
+        self._update_hint()
+        self._refresh_canvas(recompute=True)
+
+    def _build_rows(self) -> None:
+        """Rebuild the numeric rows below the canvas from the current Variant's Sources."""
+        variant = self._variant
+        assert self._rows_box is not None and variant is not None
+        self._rows.clear()
+        self._rows_box.clear()
+        with self._rows_box:
+            ui.label(
+                "Sources of this Variant — click a name to select; edit numbers to dial in"
+            ).classes("text-subtitle2")
+            if not variant.sources:
+                ui.label(
+                    "No Sources yet — switch to Place Source mode and click the canvas."
+                ).classes("text-caption")
+            for index, source in enumerate(variant.sources):
+                with ui.row().style("gap:6px;align-items:center"):
+                    name_button = (
+                        ui.button(source.name, on_click=lambda _, s=source: self._select(s))
+                        .props("dense flat")
+                        .mark(f"fp-name-{index}")
+                    )
+                    x_input = (
+                        ui.number(
+                            "x",
+                            value=source.position.x,
+                            step=0.01,
+                            on_change=lambda e, s=source: self._on_row_change(s, "x", e.value),
+                        )
+                        .props("dense")
+                        .style("width:90px")
+                        .mark(f"fp-x-{index}")
+                    )
+                    y_input = (
+                        ui.number(
+                            "y",
+                            value=source.position.y,
+                            step=0.01,
+                            on_change=lambda e, s=source: self._on_row_change(s, "y", e.value),
+                        )
+                        .props("dense")
+                        .style("width:90px")
+                        .mark(f"fp-y-{index}")
+                    )
+                    yaw_input = (
+                        ui.number(
+                            "yaw°",
+                            value=source.aim.yaw_deg,
+                            step=1.0,
+                            on_change=lambda e, s=source: self._on_row_change(s, "yaw", e.value),
+                        )
+                        .props("dense")
+                        .style("width:90px")
+                        .mark(f"fp-yaw-{index}")
+                    )
+                    ui.button("✕", on_click=lambda _, s=source: self._delete_source(s)).props(
+                        "dense flat round color=negative"
+                    ).mark(f"fp-delete-{index}")
+                    self._rows.append(_SourceRow(source, name_button, x_input, y_input, yaw_input))
+        self._sync_row_styles()
+
+    # -- canvas ------------------------------------------------------------------
+
+    def _overlay_svg(self) -> str:
+        project = self._project
+        variant = self._variant
+        assert project is not None and variant is not None and self._transform is not None
+        return build_overlay_svg(
+            self._transform,
+            venue=project.venue,
+            audience=project.audience,
+            sources=variant.sources,
+            selected=self._selected,
+            draw_points=self._draw_points,
+        )
+
+    def _refresh_canvas(self, *, recompute: bool) -> None:
+        """Update the canvas; recompute the world window on discrete commits only.
+
+        The transform is deliberately frozen during draw clicks and drag moves
+        so the ground plane never shifts under the cursor mid-gesture.
+        """
+        project = self._project
+        variant = self._variant
+        if self._canvas_box is None or project is None or variant is None:
+            return
+        changed = False
+        if recompute:
+            transform = compute_transform(
+                project.venue,
+                project.audience,
+                variant.sources,
+                self._draw_points,
+                drawing=self._mode in DRAW_MODES,
+            )
+            changed = transform != self._transform
+            self._transform = transform
+        if self._canvas is None or changed:
+            self._rebuild_canvas()
+        else:
+            self._update_overlay()
+
+    def _rebuild_canvas(self) -> None:
+        assert self._canvas_box is not None and self._transform is not None
+        transform = self._transform
+        self._canvas_box.clear()
+        with self._canvas_box:
+            self._canvas = (
+                ui.interactive_image(
+                    background_data_uri(transform),
+                    content=self._overlay_svg(),
+                    on_mouse=self._on_mouse,
+                    events=("mousedown", "mousemove", "mouseup", "click"),
+                    sanitize=False,
+                )
+                .style(f"width:{transform.width_px}px;height:{transform.height_px}px")
+                .mark("fp-canvas")
+            )
+
+    def _update_overlay(self) -> None:
+        if self._canvas is not None:
+            self._canvas.content = self._overlay_svg()
+
+    # -- mouse interaction ---------------------------------------------------------
+
+    @staticmethod
+    def _hit_test(
+        sources: list[Source], transform: CanvasTransform, px: float, py: float
+    ) -> tuple[Source | None, Literal["move", "aim"]]:
+        """Grab test on mousedown: aim tips take precedence over marker bodies.
+
+        The tip sits AIM_TIP_PX away from the body, outside the body's select
+        tolerance, so it must be tested first — otherwise the tip could never
+        be grabbed.
+        """
+        for source in sources:
+            if hit_aim_tip(source, transform, px, py):
+                return source, "aim"
+        return nearest_source(sources, transform, px, py), "move"
+
+    def _on_mouse(self, e: MouseEventArguments) -> None:
+        project = self._project
+        variant = self._variant
+        transform = self._transform
+        if project is None or variant is None or transform is None:
+            return
+        world_x, world_y = transform.to_world(e.image_x, e.image_y)
+        event_type = e.type
+
+        if event_type == "click" and self._mode in DRAW_MODES:
+            self._draw_points.append(Point(round(world_x, 2), round(world_y, 2)))
+            self._refresh_canvas(recompute=False)  # transform frozen while drawing
+            self._update_hint()
+            return
+        if event_type == "click" and self._mode == "add":
+            self._add_source_at(world_x, world_y)
+            return
+        if self._mode != "select":
+            return
+
+        if event_type == "mousedown":
+            source, kind = self._hit_test(variant.sources, transform, e.image_x, e.image_y)
+            self._select(source)
+            if source is not None:
+                self._drag = (kind, source)
+                self._drag_moved = False
+        elif event_type == "mousemove" and self._drag is not None:
+            if e.buttons == 0:
+                # button was released outside the canvas: end the drag here
+                self._end_drag()
+                return
+            kind, source = self._drag
+            if kind == "move":
+                source.position.x = round(world_x, 2)
+                source.position.y = round(world_y, 2)
+            else:
+                source.aim.yaw_deg = round(
+                    yaw_deg_to(source.position.x, source.position.y, world_x, world_y), 1
+                )
+            self._drag_moved = True
+            self._update_overlay()
+            self._sync_row_values()  # numbers follow the drag live
+        elif event_type == "mouseup" and self._drag is not None:
+            self._end_drag()
+        # plain clicks need no handling in Select mode: mousedown already selects
+
+    def _end_drag(self) -> None:
+        moved = self._drag_moved
+        self._drag = None
+        self._drag_moved = False
+        if moved:
+            self._commit()  # discrete commit: window may need to grow, forms refresh
+        else:
+            self._update_overlay()
+
+    # -- editor actions ---------------------------------------------------------------
+
+    def _set_mode(self, mode: Mode) -> None:
+        project = self._project
+        if project is None:
+            return
+        if mode == "draw_venue" and project.venue.outdoor:
+            ui.notify(
+                "An outdoor Venue has no polygon — switch off Outdoor mode first", type="warning"
+            )
+            return
+        if mode != self._mode:
+            self._draw_points = []  # unfinished points belong to the previous mode
+        self._mode = mode
+        self._drag = None
+        self._refresh_mode_buttons()
+        self._update_hint()
+        self._refresh_canvas(recompute=True)  # drawing margin changes the window
+
+    def _close_polygon(self) -> None:
+        project = self._project
+        if project is None:
+            return
+        if self._mode == "draw_venue":
+            target = "Venue"
+        elif self._mode == "draw_audience":
+            target = "Audience"
+        else:
+            ui.notify("Switch to Draw Venue or Draw Audience mode first", type="warning")
+            return
+        if len(self._draw_points) < 3:
+            ui.notify(f"A {target} polygon needs at least 3 points", type="warning")
+            return
+        new_points = [Point(p.x, p.y) for p in self._draw_points]
+        if self._mode == "draw_venue":
+            project.venue.polygon = new_points
+        else:
+            project.audience.polygon = new_points
+        self._draw_points = []
+        self._mode = "select"
+        self._refresh_mode_buttons()
+        self._update_hint()
+        self._commit()
+
+    def _toggle_outdoor(self, value: bool) -> None:
+        project = self._project
+        if project is None:
+            return
+        # Non-destructive per ticket 02: the indoor polygon/height stay in memory;
+        # Project validation refuses to save outdoors until they are cleared
+        # explicitly in the Venue form.
+        project.venue.outdoor = value
+        if value and self._mode == "draw_venue":
+            self._mode = "select"
+            self._draw_points = []
+        self._drag = None
+        self._refresh_mode_buttons()
+        self._update_hint()
+        self._commit()
+
+    def _switch_variant(self, name: str) -> None:
+        project = self._project
+        if project is None:
+            return
+        variant = next((v for v in project.variants if v.name == name), None)
+        if variant is None or variant is self._variant:
+            return
+        self._variant = variant
+        self._selected = None
+        self._drag = None
+        self._build_rows()
+        self._refresh_canvas(recompute=True)
+
+    def _select(self, source: Source | None) -> None:
+        self._selected = source
+        self._update_overlay()
+        self._sync_row_styles()
+
+    def _add_source_at(self, world_x: float, world_y: float) -> None:
+        variant = self._variant
+        if variant is None:
+            return
+        source = Source(
+            name=self._next_source_name(variant),
+            model=self._library.names[0] if self._library.names else "",
+            position=Position(round(world_x, 2), round(world_y, 2), DEFAULT_SOURCE_Z_M),
+            aim=Aim(yaw_deg=0.0, pitch_deg=0.0),
+        )
+        variant.sources.append(source)
+        self._selected = source
+        self._build_rows()
+        self._commit()
+
+    def _delete_source(self, source: Source) -> None:
+        variant = self._variant
+        if variant is None:
+            return
+        for index, candidate in enumerate(variant.sources):
+            if candidate is source:
+                del variant.sources[index]
+                break
+        if self._selected is source:
+            self._selected = None
+        self._build_rows()
+        self._commit()
+
+    def _on_row_change(self, source: Source, field: str, value: float | None) -> None:
+        """Typing in a numeric row moves the marker (rows -> canvas direction)."""
+        if self._updating or value is None:
+            return
+        if field == "x":
+            source.position.x = float(value)
+        elif field == "y":
+            source.position.y = float(value)
+        else:
+            source.aim.yaw_deg = float(value)
+        self._selected = source
+        self._commit()
+
+    @staticmethod
+    def _next_source_name(variant: Variant) -> str:
+        names = {s.name for s in variant.sources}
+        number = 1
+        while f"Source {number}" in names:
+            number += 1
+        return f"Source {number}"
+
+    # -- sync helpers ------------------------------------------------------------------
+
+    def _commit(self) -> None:
+        """After a discrete edit: refresh canvas + rows, then let the page refresh forms."""
+        self._refresh_canvas(recompute=True)
+        self._sync_row_values()
+        self._sync_row_styles()
+        self._on_commit()
+
+    def _sync_row_values(self) -> None:
+        """Push model values into the row widgets (canvas -> rows direction)."""
+        self._updating = True
+        try:
+            for row in self._rows:
+                row.x_input.value = row.source.position.x
+                row.y_input.value = row.source.position.y
+                row.yaw_input.value = row.source.aim.yaw_deg
+        finally:
+            self._updating = False
+
+    def _sync_row_styles(self) -> None:
+        for row in self._rows:
+            color = COLOR_SOURCE_SELECTED if row.source is self._selected else COLOR_SOURCE
+            row.name_button.style(f"color:{color}")
+
+    def _refresh_mode_buttons(self) -> None:
+        project = self._project
+        for mode, button in self._mode_buttons.items():
+            button.props(f"color={'primary' if mode == self._mode else 'grey'}")
+        if project is not None and self._mode_buttons:
+            # an outdoor Venue has no polygon to draw
+            self._mode_buttons["draw_venue"].set_enabled(not project.venue.outdoor)
+
+    def _update_hint(self) -> None:
+        if self._hint is None or self._project is None:
+            return
+        hint = MODE_HINTS[self._mode]
+        if self._mode in DRAW_MODES and self._draw_points:
+            hint += f" ({len(self._draw_points)} points so far)"
+        if self._project.venue.outdoor:
+            hint += " " + OUTDOOR_HINT
+        self._hint.text = hint
+
+    # -- page-driven refresh ------------------------------------------------------------
+
+    def refresh_from_project(self) -> None:
+        """Light refresh after form-based edits (the page calls this on form changes)."""
+        if self._root is None or self._project is None or self._drag is not None:
+            return  # never rebuild mid-drag; the drag's own commit refreshes
+        self._build_rows()
+        self._refresh_canvas(recompute=True)
