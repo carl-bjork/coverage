@@ -2,6 +2,8 @@
 
 **What to build:** The validated hybrid editor (wayfinder ticket "Prototype the floor-plan editor", variant D) for geometric editing of a Variant — no simulation yet. SVG canvas via `ui.interactive_image`: draw the Venue polygon by clicking vertices + Close polygon button; outdoor-mode checkbox; draw the Audience polygon; place point Sources, drag to move, drag aim tips to rotate. Numeric rows below the canvas (x/y at 0.01 m steps, yaw at 1° steps, delete per row) in two-way live sync with the canvas; selection synced canvas↔rows; toolbar with Select/Draw/Add modes. All edits persist to the Project file. A throwaway prototype of this design exists at `.scratch/generalized-coverage/prototype/prototype_floorplan_editor.py` (variant D) — rewrite properly, do not promote the prototype code.
 
+Decision source: wayfinder ticket ["Prototype the floor-plan editor"](../spec/issues/10-gui-prototype.md).
+
 **Blocked by:** 02 (App skeleton + Project file format)
 
 **Status:** done — implemented on master, code-reviewed (Standards + Spec), review feedback resolved.

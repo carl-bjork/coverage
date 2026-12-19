@@ -5,12 +5,16 @@ the CLI is being retired). Solo project (Carl). Python 3.13, uv.
 
 ## Read first
 
-- **Implementing a ticket in `docs/tickets/`?** Read `docs/spec/map.md` first —
-  it is the spec. Each ticket's "Decision source" names the spec ticket that
-  decided it. Work the frontier: tickets whose "Blocked by" are all done.
+- **Implementing a ticket in `docs/tickets/`?** Follow
+  `docs/working-a-ticket.md` (read order, verify protocol, commit, report),
+  then read `docs/spec/map.md` — it is the spec. Each ticket's "Decision
+  source" line links the spec tickets that decided it. Work the frontier:
+  tickets whose "Blocked by" are all done.
 - **Writing code or docs?** Use the vocabulary in `GLOSSARY.md` (Project,
   Variant, Venue, Audience, Receiver, Model, Source, Line Array, Element,
-  Splay, Aim, Run, Result, Metric). These terms are load-bearing.
+  Splay, Aim, Run, Result, Metric). These terms are load-bearing, and
+  `GLOSSARY.md` is the single vocabulary source: spec tickets defer to it —
+  surface wording conflicts instead of choosing.
   Exception: the legacy engine (`engine.py`, `coverage_sim.py`,
   `compare_speakers.py`) keeps its pre-glossary identifier names until it
   retires (ticket 13) — renaming now would be a wide refactor outside

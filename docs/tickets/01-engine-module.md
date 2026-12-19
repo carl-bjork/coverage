@@ -1,6 +1,6 @@
 # 01: Engine module + test port
 
-**What to build:** The simulation engine refactored into an importable Python module so the app can call it in-process, with the existing 82-test pytest suite ported alongside and green. The current CLI keeps working unchanged during the transition (its retirement is ticket 13). The development toolchain (pyproject.toml, ruff/mypy/pre-commit gate, uv.lock) is already bootstrapped — this ticket brings the legacy files clean under it. Decision source: wayfinder map `docs/spec/` — tickets "Choose the web framework and launch story" and "Fate of the CLI, tests, and existing configs".
+**What to build:** The simulation engine refactored into an importable Python module so the app can call it in-process, with the existing 82-test pytest suite ported alongside and green. The current CLI keeps working unchanged during the transition (its retirement is ticket 13). The development toolchain (pyproject.toml, ruff/mypy/pre-commit gate, uv.lock) is already bootstrapped — this ticket brings the legacy files clean under it. Decision source: wayfinder tickets ["Choose the web framework and launch story"](../spec/issues/03-choose-web-framework.md) and ["Fate of the CLI, tests, and existing configs"](../spec/issues/11-cli-tests-migration.md).
 
 **Blocked by:** None (can start immediately)
 

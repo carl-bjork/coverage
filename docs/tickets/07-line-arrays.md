@@ -2,6 +2,8 @@
 
 **What to build:** The Line Array Source type (wayfinder ticket "Decide the line-array source model"): Model preset, Element count, rig point + yaw, manual Splay angles between adjacent Elements. Simulation by discrete per-Element complex (coherent) summation at ALL frequencies, reusing the WI-11 coherent machinery — array near-field emerges from the sum. Prominent HF warning in the grating-lobe regime (element spacing > λ/2): HF results indicative, not predictive. The array hangs in the vertical plane defined by rig point + yaw; near/far distances derived from the Audience polygon projected along the aim direction, with manual override. Power metrics report per-Element + array total. Auto-aim is array-level only (ticket 09); auto-splay is ticket 08.
 
+Decision source: wayfinder ticket ["Decide the line-array source model"](../spec/issues/05-decide-line-array-model.md).
+
 **Blocked by:** 05 (Metrics + Receivers)
 
 **Status:** ready-for-agent
