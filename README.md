@@ -87,6 +87,11 @@ maximizes coverage >= `target_spl_db` is chosen (over the audience area when
 .venv/bin/python -m pytest tests/
 ```
 
+Development standards (linting, type checking, testing scope, commit and
+branching rules, local pre-commit gate — there is no CI) live in **AGENTS.md**;
+tool configs live in `pyproject.toml` / `.pre-commit-config.yaml` (set up in
+ticket `docs/tickets/01-engine-module.md`).
+
 The suite pins verified-correct behavior (IEC 61672 weightings, inverse-square
 law, incoherent power summation, geometry helpers, directivity invariants,
 calibration) and the P0 fixes from `WORK_ITEMS.md` (WI-01…WI-05).
