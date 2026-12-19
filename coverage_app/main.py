@@ -22,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from nicegui import ui
+from nicegui.elements.mixins.value_element import ValueElement
 from nicegui.events import ValueChangeEventArguments
 
 from .editor import FloorPlanEditor
@@ -31,16 +32,16 @@ from .models import PresetLibrary, load_preset_library
 from .project import (
     SUMMATIONS,
     WEIGHTINGS,
-    Aim,
     Audience,
     Point,
-    Position,
     Project,
     Receiver,
     Source,
     Variant,
     VariantSettings,
     Venue,
+    default_source_aim,
+    default_source_position,
     default_variant_settings,
     load_project,
     new_project,
@@ -177,6 +178,10 @@ class ProjectPage:
         """Form value edit on geometric fields: refresh the floor-plan editor."""
         self.floorplan.refresh_from_project()
 
+    def _bind_synced(self, element: ValueElement, target: object, prop: str) -> None:
+        """Bind a geometric form widget to the Project and refresh the editor on change."""
+        element.bind_value(target, prop).on_value_change(self._sync_floorplan)
+
     def _render_venue(self, venue: Venue) -> None:
         with ui.card():
             ui.label("Venue").classes("text-h6")
@@ -225,12 +230,8 @@ class ProjectPage:
         ui.label(label).classes("text-subtitle2")
         for i, point in enumerate(points):
             with ui.row():
-                ui.number("x (m)", value=point.x, step=0.1).bind_value(point, "x").on_value_change(
-                    self._sync_floorplan
-                )
-                ui.number("y (m)", value=point.y, step=0.1).bind_value(point, "y").on_value_change(
-                    self._sync_floorplan
-                )
+                self._bind_synced(ui.number("x (m)", value=point.x, step=0.1), point, "x")
+                self._bind_synced(ui.number("y (m)", value=point.y, step=0.1), point, "y")
                 ui.button(
                     "Remove point",
                     on_click=lambda _, pts=points, i=i: self._remove_point(pts, i),
@@ -294,25 +295,22 @@ class ProjectPage:
             self._render_settings(variant.settings)
 
     def _render_source(self, variant: Variant, source: Source, index: int) -> None:
-        # value edits on the geometric fields keep the floor-plan editor in sync
         with ui.row():
-            ui.input("Name", value=source.name).bind_value(source, "name").on_value_change(
-                self._sync_floorplan
-            )
+            self._bind_synced(ui.input("Name", value=source.name), source, "name")
             options = {name: name for name in self._library.names}
             if source.model and source.model not in options:
                 options[source.model] = f"{source.model} (missing from library!)"
             ui.select(options, label="Model", value=source.model).bind_value(source, "model")
-            ui.number("x (m)", value=source.position.x, step=0.1).bind_value(
-                source.position, "x"
-            ).on_value_change(self._sync_floorplan)
-            ui.number("y (m)", value=source.position.y, step=0.1).bind_value(
-                source.position, "y"
-            ).on_value_change(self._sync_floorplan)
+            self._bind_synced(
+                ui.number("x (m)", value=source.position.x, step=0.1), source.position, "x"
+            )
+            self._bind_synced(
+                ui.number("y (m)", value=source.position.y, step=0.1), source.position, "y"
+            )
             ui.number("z (m)", value=source.position.z, step=0.1).bind_value(source.position, "z")
-            ui.number("Yaw (deg)", value=source.aim.yaw_deg, step=1.0).bind_value(
-                source.aim, "yaw_deg"
-            ).on_value_change(self._sync_floorplan)
+            self._bind_synced(
+                ui.number("Yaw (deg)", value=source.aim.yaw_deg, step=1.0), source.aim, "yaw_deg"
+            )
             ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0).bind_value(
                 source.aim, "pitch_deg"
             )
@@ -325,8 +323,8 @@ class ProjectPage:
             Source(
                 name=f"Source {n}",
                 model=model,
-                position=Position(0.0, 0.0, 6.0),
-                aim=Aim(yaw_deg=0.0, pitch_deg=0.0),
+                position=default_source_position(),
+                aim=default_source_aim(),
             )
         )
         self._render_editor()

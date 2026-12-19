@@ -265,6 +265,6 @@ def hit_aim_tip(
     return math.hypot(px - tip_x, py - tip_y) < tolerance_px
 
 
-def yaw_deg_to(from_x: float, from_y: float, to_x: float, to_y: float) -> float:
-    """Aim yaw in degrees (0 = +x, counter-clockwise, in (-180, 180]) toward a point."""
+def yaw_toward(from_x: float, from_y: float, to_x: float, to_y: float) -> float:
+    """Aim yaw in degrees (0 = +x, counter-clockwise, in (-180, 180]) pointing from one plan point toward another."""
     return math.degrees(math.atan2(to_y - from_y, to_x - from_x))

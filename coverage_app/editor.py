@@ -23,7 +23,7 @@ against the real Project schema):
   replaces the Venue respectively Audience polygon. The canvas transform is
   frozen while drawing so the ground plane does not shift under the cursor.
 - Place Source mode: a canvas click appends a point Source to the current
-  Variant (Model = first preset library entry, same default as the form).
+  Variant (position/aim defaults from project.py, shared with the form).
 - The outdoor checkbox mirrors the ticket-02 non-destructive semantics: it
   never clears the polygon/height; saving outdoors with preserved indoor
   geometry is refused by the Project validation until the user clears it
@@ -35,9 +35,9 @@ Aim.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from typing import Literal
 
 from nicegui import ui
@@ -52,36 +52,66 @@ from .floorplan import (
     compute_transform,
     hit_aim_tip,
     nearest_source,
-    yaw_deg_to,
+    yaw_toward,
 )
 from .models import PresetLibrary
-from .project import Aim, Point, Position, Project, Source, Variant
+from .project import (
+    Point,
+    Project,
+    Source,
+    Variant,
+    default_source_aim,
+    default_source_position,
+)
 
-log = logging.getLogger(__name__)
 
-Mode = Literal["select", "draw_venue", "draw_audience", "add"]
-DRAW_MODES: tuple[Mode, ...] = ("draw_venue", "draw_audience")
+class Mode(Enum):
+    """Toolbar mode of the hybrid editor (validated design: spec ticket 10, variant D).
 
-MODE_LABELS: dict[Mode, str] = {
-    "select": "Select",
-    "draw_venue": "Draw Venue",
-    "draw_audience": "Draw Audience",
-    "add": "Place Source",
-}
-MODE_HINTS: dict[Mode, str] = {
-    "select": "Select mode: drag a Source to move it, drag its aim tip to rotate. "
-    "Click empty canvas to deselect.",
-    "draw_venue": "Draw Venue mode: click to add polygon vertices, then Close polygon "
-    "(at least 3). Leaving the mode discards unfinished points.",
-    "draw_audience": "Draw Audience mode: click to add polygon vertices, then Close polygon "
-    "(at least 3). The Audience is Project-level, shared by all Variants.",
-    "add": "Place Source mode: click the canvas to place a Source of the current Variant.",
-}
+    One enum carries key, label, hint and draw-mode membership, replacing
+    parallel label/hint maps and string comparisons; ``key`` is the stable
+    string identifier used for widget markers.
+    """
+
+    SELECT = (
+        "select",
+        "Select",
+        "Select mode: drag a Source to move it, drag its aim tip to rotate. "
+        "Click empty canvas to deselect.",
+    )
+    DRAW_VENUE = (
+        "draw_venue",
+        "Draw Venue",
+        "Draw Venue mode: click to add polygon vertices, then Close polygon "
+        "(at least 3). Leaving the mode discards unfinished points.",
+    )
+    DRAW_AUDIENCE = (
+        "draw_audience",
+        "Draw Audience",
+        "Draw Audience mode: click to add polygon vertices, then Close polygon "
+        "(at least 3). The Audience is Project-level, shared by all Variants.",
+    )
+    ADD = (
+        "add",
+        "Place Source",
+        "Place Source mode: click the canvas to place a Source of the current Variant.",
+    )
+
+    def __init__(self, key: str, label: str, hint: str) -> None:
+        self.key = key
+        self.label = label
+        self.hint = hint
+
+    @property
+    def is_draw(self) -> bool:
+        """Whether the mode draws a polygon (Venue or Audience) by clicking vertices."""
+        return self in (Mode.DRAW_VENUE, Mode.DRAW_AUDIENCE)
+
+
 OUTDOOR_HINT = (
     "Outdoor mode: no Venue polygon. The indoor design stays in memory across "
     "toggles; clear it explicitly in the Venue form below to save outdoors."
 )
-DEFAULT_SOURCE_Z_M = 6.0  # same default as the form's Add Source button (main.py)
 
 
 @dataclass
@@ -103,7 +133,7 @@ class FloorPlanEditor:
         self._on_commit = on_commit
         self._project: Project | None = None
         self._variant: Variant | None = None
-        self._mode: Mode = "select"
+        self._mode: Mode = Mode.SELECT
         self._draw_points: list[Point] = []
         self._selected: Source | None = None
         self._drag: tuple[Literal["move", "aim"], Source] | None = None
@@ -140,13 +170,13 @@ class FloorPlanEditor:
         """Build the editor card for project (the page calls this on open/new/re-render)."""
         if project is not self._project:
             # a different Project was opened: drop transient editing state
-            self._mode = "select"
+            self._mode = Mode.SELECT
             self._draw_points = []
             self._selected = None
             self._drag = None
         self._project = project
-        if project.venue.outdoor and self._mode == "draw_venue":
-            self._mode = "select"
+        if project.venue.outdoor and self._mode is Mode.DRAW_VENUE:
+            self._mode = Mode.SELECT
             self._draw_points = []
         if not any(v is self._variant for v in project.variants):
             self._variant = project.variants[0]
@@ -179,14 +209,14 @@ class FloorPlanEditor:
                     on_change=lambda e: self._switch_variant(str(e.value)),
                 ).props("dense").mark("fp-variant")
                 self._mode_buttons = {}
-                for mode in MODE_LABELS:
+                for mode in Mode:
                     self._mode_buttons[mode] = (
                         ui.button(
-                            MODE_LABELS[mode],
+                            mode.label,
                             on_click=lambda _, m=mode: self._set_mode(m),
                         )
                         .props("dense")
-                        .mark(f"fp-mode-{mode.replace('_', '-')}")
+                        .mark(f"fp-mode-{mode.key.replace('_', '-')}")
                     )
                 self._close_button = (
                     ui.button("Close polygon", on_click=lambda _: self._close_polygon())
@@ -298,7 +328,7 @@ class FloorPlanEditor:
                 project.audience,
                 variant.sources,
                 self._draw_points,
-                drawing=self._mode in DRAW_MODES,
+                drawing=self._mode.is_draw,
             )
             changed = transform != self._transform
             self._transform = transform
@@ -354,15 +384,15 @@ class FloorPlanEditor:
         world_x, world_y = transform.to_world(e.image_x, e.image_y)
         event_type = e.type
 
-        if event_type == "click" and self._mode in DRAW_MODES:
+        if event_type == "click" and self._mode.is_draw:
             self._draw_points.append(Point(round(world_x, 2), round(world_y, 2)))
             self._refresh_canvas(recompute=False)  # transform frozen while drawing
             self._update_hint()
             return
-        if event_type == "click" and self._mode == "add":
+        if event_type == "click" and self._mode is Mode.ADD:
             self._add_source_at(world_x, world_y)
             return
-        if self._mode != "select":
+        if self._mode is not Mode.SELECT:
             return
 
         if event_type == "mousedown":
@@ -382,7 +412,7 @@ class FloorPlanEditor:
                 source.position.y = round(world_y, 2)
             else:
                 source.aim.yaw_deg = round(
-                    yaw_deg_to(source.position.x, source.position.y, world_x, world_y), 1
+                    yaw_toward(source.position.x, source.position.y, world_x, world_y), 1
                 )
             self._drag_moved = True
             self._update_overlay()
@@ -406,12 +436,12 @@ class FloorPlanEditor:
         project = self._project
         if project is None:
             return
-        if mode == "draw_venue" and project.venue.outdoor:
+        if mode is Mode.DRAW_VENUE and project.venue.outdoor:
             ui.notify(
                 "An outdoor Venue has no polygon — switch off Outdoor mode first", type="warning"
             )
             return
-        if mode != self._mode:
+        if mode is not self._mode:
             self._draw_points = []  # unfinished points belong to the previous mode
         self._mode = mode
         self._drag = None
@@ -423,9 +453,9 @@ class FloorPlanEditor:
         project = self._project
         if project is None:
             return
-        if self._mode == "draw_venue":
+        if self._mode is Mode.DRAW_VENUE:
             target = "Venue"
-        elif self._mode == "draw_audience":
+        elif self._mode is Mode.DRAW_AUDIENCE:
             target = "Audience"
         else:
             ui.notify("Switch to Draw Venue or Draw Audience mode first", type="warning")
@@ -434,12 +464,12 @@ class FloorPlanEditor:
             ui.notify(f"A {target} polygon needs at least 3 points", type="warning")
             return
         new_points = [Point(p.x, p.y) for p in self._draw_points]
-        if self._mode == "draw_venue":
+        if self._mode is Mode.DRAW_VENUE:
             project.venue.polygon = new_points
         else:
             project.audience.polygon = new_points
         self._draw_points = []
-        self._mode = "select"
+        self._mode = Mode.SELECT
         self._refresh_mode_buttons()
         self._update_hint()
         self._commit()
@@ -452,8 +482,8 @@ class FloorPlanEditor:
         # Project validation refuses to save outdoors until they are cleared
         # explicitly in the Venue form.
         project.venue.outdoor = value
-        if value and self._mode == "draw_venue":
-            self._mode = "select"
+        if value and self._mode is Mode.DRAW_VENUE:
+            self._mode = Mode.SELECT
             self._draw_points = []
         self._drag = None
         self._refresh_mode_buttons()
@@ -485,8 +515,8 @@ class FloorPlanEditor:
         source = Source(
             name=self._next_source_name(variant),
             model=self._library.names[0] if self._library.names else "",
-            position=Position(round(world_x, 2), round(world_y, 2), DEFAULT_SOURCE_Z_M),
-            aim=Aim(yaw_deg=0.0, pitch_deg=0.0),
+            position=default_source_position(round(world_x, 2), round(world_y, 2)),
+            aim=default_source_aim(),
         )
         variant.sources.append(source)
         self._selected = source
@@ -555,16 +585,16 @@ class FloorPlanEditor:
     def _refresh_mode_buttons(self) -> None:
         project = self._project
         for mode, button in self._mode_buttons.items():
-            button.props(f"color={'primary' if mode == self._mode else 'grey'}")
+            button.props(f"color={'primary' if mode is self._mode else 'grey'}")
         if project is not None and self._mode_buttons:
             # an outdoor Venue has no polygon to draw
-            self._mode_buttons["draw_venue"].set_enabled(not project.venue.outdoor)
+            self._mode_buttons[Mode.DRAW_VENUE].set_enabled(not project.venue.outdoor)
 
     def _update_hint(self) -> None:
         if self._hint is None or self._project is None:
             return
-        hint = MODE_HINTS[self._mode]
-        if self._mode in DRAW_MODES and self._draw_points:
+        hint = self._mode.hint
+        if self._mode.is_draw and self._draw_points:
             hint += f" ({len(self._draw_points)} points so far)"
         if self._project.venue.outdoor:
             hint += " " + OUTDOOR_HINT

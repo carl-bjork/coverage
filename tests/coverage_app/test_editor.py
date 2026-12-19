@@ -17,10 +17,11 @@ from nicegui.testing.user import User
 from nicegui.testing.user_interaction import UserInteraction
 from nicegui.testing.user_simulation import user_simulation
 
+from coverage_app.editor import Mode
 from coverage_app.floorplan import COLOR_SOURCE_SELECTED, COLOR_VENUE, compute_transform
 from coverage_app.main import ProjectPage
 from coverage_app.models import Model, save_model
-from coverage_app.project import load_project
+from coverage_app.project import DEFAULT_SOURCE_Z_M, load_project
 
 
 def _write_seed_model(directory: Path, name: str = "TestBox") -> None:
@@ -109,6 +110,18 @@ async def open_new_project(user: User) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_mode_enum_carries_label_hint_and_draw_membership() -> None:
+    """One enum replaces the former parallel label/hint maps (review fix)."""
+    assert Mode.SELECT.label == "Select"
+    assert Mode.DRAW_VENUE.label == "Draw Venue"
+    assert Mode.DRAW_AUDIENCE.label == "Draw Audience"
+    assert Mode.ADD.label == "Place Source"
+    assert Mode.DRAW_VENUE.is_draw and Mode.DRAW_AUDIENCE.is_draw
+    assert not Mode.SELECT.is_draw and not Mode.ADD.is_draw
+    assert all(mode.hint for mode in Mode)
+    assert len({mode.key for mode in Mode}) == len(list(Mode))  # unique stable keys
+
+
 @pytest.mark.anyio
 async def test_editor_renders_for_new_project(page: tuple[ProjectPage, User]) -> None:
     project_page, user = page
@@ -121,7 +134,7 @@ async def test_editor_renders_for_new_project(page: tuple[ProjectPage, User]) ->
     await user.should_see("Close polygon")
     await user.should_see("No Sources yet")
     find_one(user, "fp-canvas")  # the SVG canvas exists
-    assert project_page.floorplan.mode == "select"
+    assert project_page.floorplan.mode is Mode.SELECT
     assert project_page.floorplan.transform is not None
 
 
@@ -149,7 +162,7 @@ async def test_draw_venue_polygon_by_clicking_vertices(page: tuple[ProjectPage, 
     assert project is not None
 
     user.find(marker="fp-mode-draw-venue").click()
-    assert project_page.floorplan.mode == "draw_venue"
+    assert project_page.floorplan.mode is Mode.DRAW_VENUE
     # entering draw mode widens the window (drawing margin)
     transform = project_page.floorplan.transform
     assert transform == compute_transform(project.venue, project.audience, [], drawing=True)
@@ -162,7 +175,7 @@ async def test_draw_venue_polygon_by_clicking_vertices(page: tuple[ProjectPage, 
     assert "<polyline" in find_one(user, "fp-canvas").content
 
     user.find(marker="fp-close-polygon").click()
-    assert project_page.floorplan.mode == "select"
+    assert project_page.floorplan.mode is Mode.SELECT
     assert [(p.x, p.y) for p in project.venue.polygon] == vertices
 
 
@@ -181,7 +194,7 @@ async def test_close_polygon_requires_three_points(page: tuple[ProjectPage, User
 
     assert any("at least 3 points" in message for message in user.notify.messages)
     assert project.venue.polygon == original  # unchanged
-    assert project_page.floorplan.mode == "draw_venue"  # still drawing
+    assert project_page.floorplan.mode is Mode.DRAW_VENUE  # still drawing
 
 
 @pytest.mark.anyio
@@ -198,7 +211,7 @@ async def test_draw_audience_polygon_is_project_level(page: tuple[ProjectPage, U
     user.find(marker="fp-close-polygon").click()
 
     assert [(p.x, p.y) for p in project.audience.polygon] == vertices
-    assert project_page.floorplan.mode == "select"
+    assert project_page.floorplan.mode is Mode.SELECT
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +236,8 @@ async def test_place_source_by_clicking_canvas(page: tuple[ProjectPage, User]) -
     assert source.model == "TestBox"  # first preset library Model
     assert source.position.x == pytest.approx(5.0, abs=0.01)
     assert source.position.y == pytest.approx(5.0, abs=0.01)
+    assert source.position.z == DEFAULT_SOURCE_Z_M  # single-sourced with the form (project.py)
+    assert source.aim.yaw_deg == 0.0 and source.aim.pitch_deg == 0.0
     # the numeric row appeared and shows the placed position
     assert find_one(user, "fp-x-0").value == pytest.approx(5.0, abs=0.01)
     assert find_one(user, "fp-y-0").value == pytest.approx(5.0, abs=0.01)

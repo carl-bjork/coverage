@@ -566,6 +566,20 @@ def save_project(project: Project, path: Path, *, model_names: Collection[str]) 
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_SOURCE_Z_M = 6.0
+"""Default height above the ground plane for a newly placed Source (form and canvas agree)."""
+
+
+def default_source_position(x: float = 0.0, y: float = 0.0) -> Position:
+    """Position for a newly placed Source at plan coordinates (x, y), at the default height."""
+    return Position(x, y, DEFAULT_SOURCE_Z_M)
+
+
+def default_source_aim() -> Aim:
+    """Aim for a newly placed Source: horizontal (pitch 0), facing +x (yaw 0)."""
+    return Aim(yaw_deg=0.0, pitch_deg=0.0)
+
+
 def default_variant_settings() -> VariantSettings:
     """Explicit starter settings for a new Variant (all values written to the file)."""
     return VariantSettings(

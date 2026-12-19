@@ -19,7 +19,7 @@ from coverage_app.floorplan import (
     grid_step_m,
     hit_aim_tip,
     nearest_source,
-    yaw_deg_to,
+    yaw_toward,
 )
 from coverage_app.project import Aim, Audience, Point, Position, Source, Venue
 
@@ -270,9 +270,9 @@ def test_hit_aim_tip_distinguishes_tip_from_body() -> None:
     assert not hit_aim_tip(source, t, cx, cy)  # body center is AIM_TIP_PX away
 
 
-def test_yaw_deg_to_cardinal_directions() -> None:
-    assert yaw_deg_to(0, 0, 1, 0) == pytest.approx(0.0)
-    assert yaw_deg_to(0, 0, 0, 1) == pytest.approx(90.0)
-    assert yaw_deg_to(0, 0, -1, 0) == pytest.approx(180.0)
-    assert yaw_deg_to(0, 0, 0, -1) == pytest.approx(-90.0)
-    assert yaw_deg_to(2, 3, 2, 3) == 0.0  # degenerate point: atan2(0, 0) = 0
+def test_yaw_toward_cardinal_directions() -> None:
+    assert yaw_toward(0, 0, 1, 0) == pytest.approx(0.0)
+    assert yaw_toward(0, 0, 0, 1) == pytest.approx(90.0)
+    assert yaw_toward(0, 0, -1, 0) == pytest.approx(180.0)
+    assert yaw_toward(0, 0, 0, -1) == pytest.approx(-90.0)
+    assert yaw_toward(2, 3, 2, 3) == 0.0  # degenerate point: atan2(0, 0) = 0
