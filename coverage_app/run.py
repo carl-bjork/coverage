@@ -1,0 +1,322 @@
+"""Run adapter: Project schema -> engine calls -> in-memory Result (ticket 04).
+
+The engine's run()/run_bands() are CLI-oriented: they validate a config dict,
+write maps/CSVs/PNGs to an outdir and print summaries. For in-process app use
+this module composes the engine's lower-level importable functions instead
+(build_grid, speaker_maps, combine_maps, metrics, resolve_summation,
+solve_power_for_avg_db) — all pure numpy, no disk I/O, so automatic
+re-simulations during editing produce ephemeral in-memory Results only
+(spec ticket 12; persistence is ticket 06). engine.py itself is not modified.
+
+Scope (ticket 04): broadband Runs only. A Variant with frequency_bands_hz set
+is refused with a clear error (band sweeps are ticket 10). Runs never re-solve
+auto-aim: the Aim stored on each Source is used as-is (spec ticket 12;
+the explicit auto-aim action is ticket 09).
+
+Schema -> engine mapping (judgment calls, flagged for review):
+- Venue window: the engine grid is a rectangle from the origin
+  (build_grid(room, step) with room["length"]/room["width"]). An indoor Venue
+  maps to its polygon's bounding box (the grid is shifted to the box origin
+  afterwards, so Sources keep world coordinates). An outdoor Venue has no
+  polygon — the window is the bounding box of the Audience polygon plus all
+  Source positions, padded by OUTDOOR_PAD_M on every side (an unbounded
+  ground plane needs *some* finite window; the Audience + Sources are the
+  content that must be covered).
+- Validation mirrors engine.validate_config semantics but in world
+  coordinates (the engine validates against an origin-framed room rectangle):
+  indoor — ear height within (0, height_m], Source z within [0, height_m],
+  Source plan position inside the Venue bounding box; outdoor — ear height
+  > 0, Source z >= 0 (above the ground plane, no ceiling).
+- Audience mask: engine.audience_mask only accepts rectangles, but the
+  Project Audience is an arbitrary polygon, so the mask is computed here
+  (vectorized ray casting, boundary points included — matching the engine's
+  inclusive rectangle semantics).
+- Model -> engine preset: Model fields mirror engine.SPEAKER_PRESETS entries
+  (see models.py), so the mapping is a field-by-field copy into the engine's
+  preset dict shape.
+- Calibration (calibrate_avg_db set): the drive power is solved with
+  engine.solve_power_for_avg_db at the stored Aim. The engine's run() solves
+  twice (provisional power for its auto-aim sweep, then exact re-calibration);
+  Runs never auto-aim, so one solve at the final Aim is exact.
+- Weighting: passed through to the engine; in broadband mode the engine's
+  weighting_db() returns 0 dB for any weighting (no band to weight), so
+  A/C weighting is a no-op until ticket 10.
+
+Vocabulary per GLOSSARY.md: Project, Variant, Venue, Audience, Source, Model,
+Aim, Run, Result, Metric.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+import engine
+
+from .jsonval import FormatError
+from .models import Model, PresetLibrary
+from .project import Point, Project, Variant
+
+OUTDOOR_PAD_M = 5.0
+"""World-margin added on every side of an outdoor Venue's Run window (m).
+
+An outdoor Venue is an unbounded ground plane, so the Run window is derived
+from the content (Audience polygon + Source positions) plus this pad.
+"""
+
+MASK_BOUNDARY_EPS_M = 1e-9
+"""Tolerance for treating a grid point as lying on the Audience polygon boundary."""
+
+
+class RunError(ValueError):
+    """A Run cannot execute with the current Project/Variant state.
+
+    Raised instead of crashing the UI: the page presents the message and
+    keeps the previous Result marked stale (spec ticket 12).
+    """
+
+
+@dataclass
+class Result:
+    """The output of one Run: coverage map + Metric values (GLOSSARY.md).
+
+    Ephemeral by construction: produced in memory by run_variant(), written
+    nowhere (persisted run records are ticket 06). ``stale`` is set by the
+    page when a later Run fails — the previous Result is kept but marked
+    stale (spec ticket 12).
+    """
+
+    variant_name: str
+    xs: np.ndarray  # grid x coordinates (m), len = spl_db.shape[1]
+    ys: np.ndarray  # grid y coordinates (m), len = spl_db.shape[0]
+    spl_db: np.ndarray  # total SPL map (dB), shape (len(ys), len(xs)), meshgrid indexing="xy"
+    metrics: dict[str, float]  # engine.metrics() over the Audience mask
+    summation: str  # resolved summation policy ("incoherent" for broadband)
+    drive_power_w: float  # per-Source drive power actually used (after calibration)
+    target_spl_db: float
+    stale: bool = False
+
+
+def model_to_engine_preset(model: Model) -> dict[str, object]:
+    """Map a Model to the engine's speaker preset dict shape (field-by-field copy)."""
+    return {
+        "sensitivity_db": model.sensitivity_db,
+        "power_w": model.power_w,
+        "peak_power_w": model.peak_power_w,
+        "max_spl_continuous_db": model.max_spl_continuous_db,
+        "max_spl_peak_db": model.max_spl_peak_db,
+        "datasheet_max_spl_db": model.datasheet_max_spl_db,
+        "pattern_h_deg": model.pattern_h_deg,
+        "pattern_v_deg": model.pattern_v_deg,
+        "lf_f10_hz": model.lf_f10_hz,
+        "pattern_full_hz": model.pattern_full_hz,
+        "pattern_omni_hz": model.pattern_omni_hz,
+        "band_max_spl_db": model.band_max_spl_db,
+    }
+
+
+def audience_polygon_mask(xs: np.ndarray, ys: np.ndarray, polygon: list[Point]) -> np.ndarray:
+    """Boolean mask over the grid for an arbitrary Audience polygon.
+
+    Vectorized even-odd ray casting; points on the polygon boundary count as
+    inside (the engine's rectangle mask is inclusive too). Shape matches
+    np.meshgrid(xs, ys, indexing="xy"): (len(ys), len(xs)).
+    """
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    px = gx.ravel()
+    py = gy.ravel()
+    inside = np.zeros(px.shape, dtype=bool)
+    on_boundary = np.zeros(px.shape, dtype=bool)
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i].x, polygon[i].y
+        x2, y2 = polygon[(i + 1) % n].x, polygon[(i + 1) % n].y
+        # ray casting: does the edge cross the horizontal ray from the point toward +x?
+        crosses = (y1 > py) != (y2 > py)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x_intersect = (x2 - x1) * (py - y1) / (y2 - y1) + x1
+        inside ^= crosses & (px < x_intersect)
+        # boundary inclusion: distance from the point to the segment <= eps
+        # (accumulated separately: a later edge's ray-casting toggle must not
+        # flip a boundary point back off)
+        dx, dy = x2 - x1, y2 - y1
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq <= 0.0:
+            on_segment = (px == x1) & (py == y1)
+        else:
+            t = np.clip(((px - x1) * dx + (py - y1) * dy) / seg_len_sq, 0.0, 1.0)
+            on_segment = (px - (x1 + t * dx)) ** 2 + (
+                py - (y1 + t * dy)
+            ) ** 2 <= MASK_BOUNDARY_EPS_M**2
+        on_boundary |= on_segment
+    return (inside | on_boundary).reshape(gx.shape)
+
+
+def _run_window(project: Project, variant: Variant) -> tuple[float, float, float, float]:
+    """World-coordinate Run window (x0, y0, x1, y1) for the Variant's Venue.
+
+    Indoor: the Venue polygon's bounding box. Outdoor: the bounding box of
+    the Audience polygon plus all Source positions, padded by OUTDOOR_PAD_M.
+    """
+    venue = project.venue
+    if not venue.outdoor:
+        if len(venue.polygon) < 3:
+            raise RunError("an indoor Venue needs a polygon with at least 3 points")
+        xs = [p.x for p in venue.polygon]
+        ys = [p.y for p in venue.polygon]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        if x1 - x0 <= 0.0 or y1 - y0 <= 0.0:
+            raise RunError("the Venue polygon is degenerate (zero width or height)")
+        return x0, y0, x1, y1
+    xs = [p.x for p in project.audience.polygon] + [s.position.x for s in variant.sources]
+    ys = [p.y for p in project.audience.polygon] + [s.position.y for s in variant.sources]
+    if not xs:
+        raise RunError("an outdoor Venue needs an Audience polygon or Sources to bound the Run")
+    return (
+        min(xs) - OUTDOOR_PAD_M,
+        min(ys) - OUTDOOR_PAD_M,
+        max(xs) + OUTDOOR_PAD_M,
+        max(ys) + OUTDOOR_PAD_M,
+    )
+
+
+def _validate_run_inputs(project: Project, variant: Variant) -> None:
+    """Mirror engine.validate_config semantics in world coordinates; raises RunError."""
+    venue = project.venue
+    settings = variant.settings
+    if settings.frequency_bands_hz:
+        raise RunError(
+            "band sweeps are not supported yet (ticket 10) — clear Frequency bands "
+            "for a broadband Run"
+        )
+    if not variant.sources:
+        raise RunError(f"Variant {variant.name!r} has no Sources to run")
+    if settings.grid_step_m is None or settings.grid_step_m <= 0:
+        raise RunError(f"grid step must be > 0, got {settings.grid_step_m!r}")
+    if settings.power_w is None or settings.power_w <= 0:
+        raise RunError(f"drive power must be > 0, got {settings.power_w!r}")
+    if venue.ear_height_m is None or venue.ear_height_m <= 0:
+        raise RunError(f"ear height must be > 0, got {venue.ear_height_m!r}")
+    if len(project.audience.polygon) < 3:
+        raise RunError("the Audience polygon needs at least 3 points")
+    if venue.outdoor:
+        for source in variant.sources:
+            z = source.position.z
+            if z is None or z < 0:
+                raise RunError(
+                    f"Source {source.name!r} at z={z!r} is below the ground plane (z must be >= 0)"
+                )
+    else:
+        height = venue.height_m
+        if height is None or height <= 0:
+            raise RunError(f"an indoor Venue requires a height, got {height!r}")
+        if venue.ear_height_m > height:
+            raise RunError(
+                f"ear height {venue.ear_height_m} m is above the Venue height {height} m"
+            )
+        for source in variant.sources:
+            z = source.position.z
+            if z is None or not 0.0 <= z <= height:
+                raise RunError(
+                    f"Source {source.name!r} at z={z!r} is outside the Venue (height {height} m)"
+                )
+
+
+def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> Result:
+    """Execute one broadband Run of a Variant, in process, writing nothing to disk.
+
+    Composes the engine's lower-level functions (no run()/run_bands(), no
+    outdir). Raises RunError when the Run cannot execute; engine.ConfigError
+    is re-raised as RunError so the page has a single exception type.
+    """
+    _validate_run_inputs(project, variant)
+    settings = variant.settings
+    venue = project.venue
+
+    speakers = []
+    presets = []
+    for source in variant.sources:
+        try:
+            model = library.require(source.model)
+        except FormatError as e:
+            raise RunError(str(e)) from e
+        speakers.append(
+            {
+                "name": source.name,
+                "position": [source.position.x, source.position.y, source.position.z],
+                "yaw_deg": source.aim.yaw_deg,
+                "pitch_deg": source.aim.pitch_deg,
+            }
+        )
+        presets.append(model_to_engine_preset(model))
+
+    x0, y0, x1, y1 = _run_window(project, variant)
+    xs, ys = engine.build_grid({"length": x1 - x0, "width": y1 - y0}, settings.grid_step_m)
+    xs = xs + x0  # shift the origin-framed engine grid into world coordinates
+    ys = ys + y0
+
+    # indoor: Sources must lie inside the Venue bounding box (engine room-rect semantics)
+    if not venue.outdoor:
+        for source in variant.sources:
+            if not (x0 <= source.position.x <= x1 and y0 <= source.position.y <= y1):
+                raise RunError(
+                    f"Source {source.name!r} at ({source.position.x}, {source.position.y}) "
+                    f"is outside the Venue window ({x0:g}..{x1:g} x {y0:g}..{y1:g} m)"
+                )
+
+    try:
+        summation = engine.resolve_summation({"summation": settings.summation}, None)
+    except engine.ConfigError as e:
+        raise RunError(str(e)) from e
+
+    mask = audience_polygon_mask(xs, ys, project.audience.polygon)
+    if not mask.any():
+        raise RunError("the Audience polygon covers no grid points")
+
+    listener_z = venue.ear_height_m
+    weighting = settings.weighting
+    air = settings.air_absorption_db_per_m
+    if settings.calibrate_avg_db is not None:
+        # one exact solve at the stored Aim (Runs never auto-aim, so no
+        # provisional solve is needed — see module docstring)
+        drive_power_w = engine.solve_power_for_avg_db(
+            speakers,
+            presets,
+            xs,
+            ys,
+            listener_z,
+            None,
+            weighting,
+            settings.calibrate_avg_db,
+            mask=mask,
+            air_db_per_m=air,
+            summation=summation,
+        )
+    else:
+        drive_power_w = settings.power_w
+
+    maps = engine.speaker_maps(
+        speakers,
+        presets,
+        xs,
+        ys,
+        listener_z,
+        drive_power_w,
+        None,
+        weighting,
+        air_db_per_m=air,
+        summation=summation,
+    )
+    total = engine.combine_maps(maps, summation)
+    metrics = engine.metrics(total, xs, ys, settings.target_spl_db, mask=mask)
+    return Result(
+        variant_name=variant.name,
+        xs=xs,
+        ys=ys,
+        spl_db=total,
+        metrics=metrics,
+        summation=summation,
+        drive_power_w=drive_power_w,
+        target_spl_db=settings.target_spl_db,
+    )

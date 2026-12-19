@@ -17,11 +17,12 @@ whole Project before writing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from pathlib import Path
 
-from nicegui import ui
+from nicegui import background_tasks, ui
 from nicegui.elements.mixins.value_element import ValueElement
 from nicegui.events import ValueChangeEventArguments
 
@@ -48,6 +49,7 @@ from .project import (
     save_project,
     unresolved_model_names,
 )
+from .run import Result, RunError, run_variant
 
 log = logging.getLogger(__name__)
 
@@ -108,18 +110,32 @@ class ProjectPage:
         self._path: Path | None = None
         self._canvas_variant: Variant | None = None  # the page's single Variant selection
         self._preset_error: str | None = None
+        # Run state (ticket 04): one ephemeral in-memory Result for the selected
+        # Variant; persisted run records are ticket 06.
+        self._result: Result | None = None
+        self._result_variant: Variant | None = None
+        self._run_error: str | None = None  # last Run failure message (shown in the status)
+        self._last_auto_error: str | None = None  # dedupe identical auto re-sim failures
+        self._run_container: ui.column | None = None
+        self._run_status: ui.label | None = None
+        self._heatmap: ui.plotly | None = None
         try:
             self._library = load_preset_library(presets_dir)
         except FormatError as e:
             log.warning("Preset library failed to load: %s", e)
             self._library = PresetLibrary({})
             self._preset_error = str(e)
-        self.floorplan = FloorPlanEditor(self._library, on_commit=self._refresh_forms)
+        self.floorplan = FloorPlanEditor(self._library, on_commit=self._on_editor_commit)
 
     @property
     def project(self) -> Project | None:
         """The currently open Project (None before New/Open)."""
         return self._project
+
+    @property
+    def result(self) -> Result | None:
+        """The page's current ephemeral Result (None before the first successful Run)."""
+        return self._result
 
     # -- page structure ------------------------------------------------------
 
@@ -137,6 +153,7 @@ class ProjectPage:
             ui.button("Save As…", on_click=self._save_as)
         self._path_label = ui.label("").classes("text-caption")
         self._floorplan_container = ui.column().classes("w-full")
+        self._run_container = ui.column().classes("w-full")
         self._form_container = ui.column().classes("w-full")
         self._update_path_label()
         self._render_editor()
@@ -145,9 +162,10 @@ class ProjectPage:
         self._path_label.text = f"File: {self._path}" if self._path else "File: (unsaved)"
 
     def _render_editor(self) -> None:
-        """Full re-render: form widgets and the floor-plan editor (open/new/structural edits)."""
+        """Full re-render: forms, floor-plan editor and Run card (open/new/structural edits)."""
         self._render_forms()
         self._render_floorplan()
+        self._render_run()
 
     def _refresh_forms(self) -> None:
         """Rebuild only the form widgets (called by the editor after discrete commits)."""
@@ -205,22 +223,52 @@ class ProjectPage:
         """Form value edit on geometric fields: refresh the floor-plan editor."""
         self.floorplan.refresh_from_project()
 
+    def _on_user_edit(self, element: ValueElement) -> None:
+        """Re-simulate on a genuine browser edit of a Run-input widget.
+
+        Hooked on the raw 'update:<value-prop>' client event rather than
+        on_value_change: the latter also fires when the binding refresh loop
+        pushes model values into the widget (e.g. while the canvas drag is
+        still in progress), which must not trigger a Run — re-simulation is
+        update-on-release (spec ticket 12).
+        """
+        element.on(f"update:{element.VALUE_PROP}", lambda _: self._request_resim())
+
     def _bind_synced(self, element: ValueElement, target: object, prop: str) -> None:
-        """Bind a geometric form widget to the Project and refresh the editor on change."""
+        """Bind a geometric form widget: refresh the editor and re-simulate on user edits."""
         element.bind_value(target, prop).on_value_change(self._sync_floorplan)
+        self._on_user_edit(element)
+
+    def _bind_run(self, element: ValueElement, target: object, prop: str) -> None:
+        """Bind a Run-input form widget and re-simulate on every user edit."""
+        element.bind_value(target, prop)
+        self._on_user_edit(element)
+
+    def _bind_color(self, element: ValueElement, target: object, prop: str) -> None:
+        """Bind a color-range widget: re-render the heatmap scale, no re-Run needed."""
+        element.bind_value(target, prop)
+        element.on(f"update:{element.VALUE_PROP}", lambda _: self._refresh_heatmap_colors())
 
     def _render_venue(self, venue: Venue) -> None:
         with ui.card():
             ui.label("Venue").classes("text-h6")
-            ui.checkbox(
+            outdoor = ui.checkbox(
                 "Outdoor venue (no polygon — unbounded ground plane)", value=venue.outdoor
-            ).bind_value(venue, "outdoor").on_value_change(lambda _: self._render_editor())
-            ui.number("Ear height (m)", value=venue.ear_height_m, min=0.0, step=0.1).bind_value(
-                venue, "ear_height_m"
+            ).bind_value(venue, "outdoor")
+            outdoor.on_value_change(lambda _: self._render_editor())
+            self._on_user_edit(outdoor)
+            self._bind_run(
+                ui.number("Ear height (m)", value=venue.ear_height_m, min=0.0, step=0.1),
+                venue,
+                "ear_height_m",
             )
-            ui.number("Height (m, indoor)", value=venue.height_m, min=0.0, step=0.5).props(
-                "clearable"
-            ).bind_value(venue, "height_m")
+            self._bind_run(
+                ui.number("Height (m, indoor)", value=venue.height_m, min=0.0, step=0.5).props(
+                    "clearable"
+                ),
+                venue,
+                "height_m",
+            )
             self._render_polygon(venue.polygon, "Venue polygon (plan view, m)")
             if venue.outdoor:
                 if venue.polygon or venue.height_m is not None:
@@ -244,6 +292,7 @@ class ProjectPage:
         venue.polygon.clear()
         venue.height_m = None
         self._render_editor()
+        self._request_resim()
 
     def _render_audience(self, audience: Audience) -> None:
         with ui.card():
@@ -268,10 +317,12 @@ class ProjectPage:
     def _add_point(self, points: list[Point]) -> None:
         points.append(Point(0.0, 0.0))
         self._render_editor()
+        self._request_resim()
 
     def _remove_point(self, points: list[Point], index: int) -> None:
         del points[index]
         self._render_editor()
+        self._request_resim()
 
     # -- Receivers -------------------------------------------------------------
 
@@ -327,19 +378,23 @@ class ProjectPage:
             options = {name: name for name in self._library.names}
             if source.model and source.model not in options:
                 options[source.model] = f"{source.model} (missing from library!)"
-            ui.select(options, label="Model", value=source.model).bind_value(source, "model")
+            self._bind_run(ui.select(options, label="Model", value=source.model), source, "model")
             self._bind_synced(
                 ui.number("x (m)", value=source.position.x, step=0.1), source.position, "x"
             )
             self._bind_synced(
                 ui.number("y (m)", value=source.position.y, step=0.1), source.position, "y"
             )
-            ui.number("z (m)", value=source.position.z, step=0.1).bind_value(source.position, "z")
+            self._bind_run(
+                ui.number("z (m)", value=source.position.z, step=0.1), source.position, "z"
+            )
             self._bind_synced(
                 ui.number("Yaw (deg)", value=source.aim.yaw_deg, step=1.0), source.aim, "yaw_deg"
             )
-            ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0).bind_value(
-                source.aim, "pitch_deg"
+            self._bind_run(
+                ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0),
+                source.aim,
+                "pitch_deg",
             )
             ui.button("Remove", on_click=lambda _, v=variant, i=index: self._remove_source(v, i))
 
@@ -355,10 +410,12 @@ class ProjectPage:
             )
         )
         self._render_editor()
+        self._request_resim()
 
     def _remove_source(self, variant: Variant, index: int) -> None:
         del variant.sources[index]
         self._render_editor()
+        self._request_resim()
 
     def _add_variant(self) -> None:
         assert self._project is not None
@@ -383,33 +440,58 @@ class ProjectPage:
 
     def _render_settings(self, settings: VariantSettings) -> None:
         with ui.grid(columns=4).classes("w-full"):
-            ui.number("Target SPL (dB)", value=settings.target_spl_db, step=1.0).bind_value(
-                settings, "target_spl_db"
+            self._bind_run(
+                ui.number("Target SPL (dB)", value=settings.target_spl_db, step=1.0),
+                settings,
+                "target_spl_db",
             )
-            ui.number(
-                "Drive power per Source (W)", value=settings.power_w, min=0.0, step=10.0
-            ).bind_value(settings, "power_w")
-            ui.select(WEIGHTING_OPTIONS, label="Weighting", value=settings.weighting).bind_value(
-                settings, "weighting"
+            self._bind_run(
+                ui.number("Drive power per Source (W)", value=settings.power_w, min=0.0, step=10.0),
+                settings,
+                "power_w",
             )
-            ui.number("Grid step (m)", value=settings.grid_step_m, min=0.01, step=0.1).bind_value(
-                settings, "grid_step_m"
+            self._bind_run(
+                ui.select(WEIGHTING_OPTIONS, label="Weighting", value=settings.weighting),
+                settings,
+                "weighting",
             )
-            ui.select(SUMMATION_OPTIONS, label="Summation", value=settings.summation).bind_value(
-                settings, "summation"
+            self._bind_run(
+                ui.number("Grid step (m)", value=settings.grid_step_m, min=0.01, step=0.1),
+                settings,
+                "grid_step_m",
             )
-            ui.number("Color min (dB)", value=settings.color_range_min_db, step=1.0).bind_value(
-                settings, "color_range_min_db"
+            self._bind_run(
+                ui.select(SUMMATION_OPTIONS, label="Summation", value=settings.summation),
+                settings,
+                "summation",
             )
-            ui.number("Color max (dB)", value=settings.color_range_max_db, step=1.0).bind_value(
-                settings, "color_range_max_db"
+            self._bind_color(
+                ui.number("Color min (dB)", value=settings.color_range_min_db, step=1.0),
+                settings,
+                "color_range_min_db",
             )
-            ui.number(
-                "Air absorption (dB/m)", value=settings.air_absorption_db_per_m, min=0.0, step=0.001
-            ).bind_value(settings, "air_absorption_db_per_m")
-            ui.number(
-                "Calibrate avg (dB, empty = off)", value=settings.calibrate_avg_db, step=1.0
-            ).props("clearable").bind_value(settings, "calibrate_avg_db")
+            self._bind_color(
+                ui.number("Color max (dB)", value=settings.color_range_max_db, step=1.0),
+                settings,
+                "color_range_max_db",
+            )
+            self._bind_run(
+                ui.number(
+                    "Air absorption (dB/m)",
+                    value=settings.air_absorption_db_per_m,
+                    min=0.0,
+                    step=0.001,
+                ),
+                settings,
+                "air_absorption_db_per_m",
+            )
+            self._bind_run(
+                ui.number(
+                    "Calibrate avg (dB, empty = off)", value=settings.calibrate_avg_db, step=1.0
+                ).props("clearable"),
+                settings,
+                "calibrate_avg_db",
+            )
         ui.input(
             "Frequency bands (Hz, empty = broadband)",
             value=format_frequency_bands(settings.frequency_bands_hz),
@@ -431,6 +513,244 @@ class ProjectPage:
             settings.frequency_bands_hz = parse_frequency_bands(str(e.value or ""))
         except FormatError as ex:
             ui.notify(str(ex), type="negative")
+            return
+        self._request_resim()  # band sweeps themselves are refused by the Run (ticket 10)
+
+    # -- Run / Result (ticket 04) ------------------------------------------------
+
+    def _on_editor_commit(self) -> None:
+        """Editor discrete commit (drag release, row edit, polygon close, add/delete):
+        refresh the forms and re-simulate (ephemeral Result, update-on-release)."""
+        self._refresh_forms()
+        self._request_resim()
+
+    def _request_resim(self) -> None:
+        """Schedule an ephemeral re-Run of the selected Variant after an edit.
+
+        Called from sync commit points (editor on_commit, form client events).
+        The Run itself still executes synchronously inside the scheduled
+        handler — spec ticket 12: no background compute, no process pool. The
+        task only defers the compute past the current handler so the
+        "Simulating…" label can render first (the handler yields once). The
+        run container is passed as the task context so UI calls inside the
+        task (ui.notify on failure, element creation) resolve their slot and
+        client — without it NiceGUI raises "current slot cannot be determined".
+        """
+        if self._project is None or self._canvas_variant is None or self._run_container is None:
+            return
+        background_tasks.create(
+            self._run_selected_variant(),
+            name="coverage-auto-resim",
+            context=self._run_container,
+        )
+
+    async def _simulate(self) -> None:
+        """Simulate button: a fresh Run of the selected Variant.
+
+        Produces an ephemeral in-memory Result only — writing run records to
+        results/ is ticket 06, not this ticket.
+        """
+        await self._run_selected_variant(manual=True)
+
+    async def _run_selected_variant(self, *, manual: bool = False) -> None:
+        """Execute one Run synchronously in the handler (spec ticket 12).
+
+        Sets the "Simulating…" status, yields to the event loop once so the
+        label renders, then computes. On failure: error notification, previous
+        Result kept but marked stale.
+        """
+        project = self._project
+        variant = self._canvas_variant
+        if project is None or variant is None:
+            if manual:
+                ui.notify("Open a Project and select a Variant first", type="warning")
+            return
+        self._set_run_status("Simulating…")
+        await asyncio.sleep(0)  # let the label render before the blocking compute
+        try:
+            result = run_variant(project, variant, self._library)
+        except RunError as e:
+            self._run_error = str(e)
+            if self._result is not None:
+                self._result.stale = True
+            # notify on every manual failure; auto re-sims dedupe identical
+            # consecutive failures so typing an invalid value does not spam
+            if manual or str(e) != self._last_auto_error:
+                ui.notify(f"Run failed: {e}", type="negative")
+            if not manual:
+                self._last_auto_error = str(e)
+            self._render_run()
+            return
+        self._result = result
+        self._result_variant = variant
+        self._run_error = None
+        self._last_auto_error = None
+        self._render_run()
+
+    def _set_run_status(self, text: str) -> None:
+        if self._run_status is not None:
+            self._run_status.text = text
+
+    def _render_run(self) -> None:
+        """Re-render the Run card: Simulate button, status, heatmap, metrics."""
+        if self._run_container is None:
+            return
+        # invariant: the displayed Result belongs to the selected Variant
+        # (opening another Project, switching Variants or removing the
+        # Variant invalidates it)
+        if self._result is not None and self._result_variant is not self._canvas_variant:
+            self._result = None
+            self._result_variant = None
+            self._run_error = None
+        self._run_container.clear()
+        self._heatmap = None
+        with self._run_container:
+            with ui.card().classes("w-full"):
+                ui.label("Run").classes("text-h6")
+                with ui.row().classes("items-center"):
+                    ui.button("Simulate", on_click=self._simulate).mark("run-simulate")
+                    self._run_status = ui.label("").mark("run-status")
+                    if self._result is not None and self._result.stale:
+                        ui.badge("stale", color="warning").mark("run-stale")
+                project = self._project
+                variant = self._canvas_variant
+                if project is None:
+                    self._run_status.text = "No Project open — create or open one to run."
+                    return
+                if variant is None:
+                    self._run_status.text = "No Variant selected."
+                    return
+                if self._run_error is not None:
+                    self._run_status.text = f"Run failed: {self._run_error}"
+                    self._run_status.classes("text-negative")
+                elif self._result is None:
+                    self._run_status.text = "No Result yet — press Simulate or edit the design."
+                else:
+                    self._run_status.text = (
+                        f"Up to date — {self._result.variant_name} "
+                        f"(ephemeral Result, {self._result.summation} summation, "
+                        f"{self._result.drive_power_w:.1f} W per Source)"
+                    )
+                if self._result is None:
+                    return
+                result = self._result
+                self._heatmap = (
+                    ui.plotly(self._build_figure(result))
+                    .classes("w-full" + (" opacity-40" if result.stale else ""))
+                    .mark("run-heatmap")
+                )
+                ui.label(self._format_metrics(result)).mark("run-metrics")
+
+    @staticmethod
+    def _format_metrics(result: Result) -> str:
+        m = result.metrics
+        return (
+            f"Audience ({m['n_points']:.0f} of {m['grid_points']:.0f} grid points): "
+            f"min {m['min_db']:.1f} / avg {m['avg_db']:.1f} / max {m['max_db']:.1f} dB · "
+            f"uniformity {m['uniformity_db']:.1f} dB · "
+            f"coverage >= {result.target_spl_db:.0f} dB: {m['coverage_pct']:.1f}% · "
+            f"within +/-3 dB: {m['within_pm3db_pct']:.1f}%"
+        )
+
+    def _build_figure(self, result: Result) -> dict:
+        """Plotly figure (declarative dict) for the Result's coverage heatmap.
+
+        Zoom/pan/hover are native to plotly.js; the Variant's color range pins
+        zmin/zmax. Overlays (Venue/Audience outlines, Source markers, the
+        target-SPL contour) are drawn in world coordinates — the same meters
+        the Run grid uses — so no canvas transform is needed here. uirevision
+        keeps the user's zoom/pan across automatic re-renders.
+        """
+        project = self._project
+        variant = self._canvas_variant
+        assert project is not None and variant is not None
+        settings = variant.settings
+        traces: list[dict] = [
+            {
+                "type": "heatmap",
+                "x": result.xs.tolist(),
+                "y": result.ys.tolist(),
+                "z": result.spl_db.tolist(),
+                "zmin": settings.color_range_min_db,
+                "zmax": settings.color_range_max_db,
+                "colorscale": "Inferno",  # matches the engine's PNG export
+                "colorbar": {"title": {"text": "dB SPL"}},
+                "hovertemplate": "x %{x:.2f} m<br>y %{y:.2f} m<br>%{z:.1f} dB<extra></extra>",
+            },
+            {
+                # target-SPL contour, like the engine's PNG export
+                "type": "contour",
+                "x": result.xs.tolist(),
+                "y": result.ys.tolist(),
+                "z": result.spl_db.tolist(),
+                "contours": {
+                    "start": result.target_spl_db,
+                    "end": result.target_spl_db,
+                    "size": 1,
+                },
+                "line": {"color": "cyan", "width": 2},
+                "showscale": False,
+                "hoverinfo": "skip",
+            },
+        ]
+        if not project.venue.outdoor and project.venue.polygon:
+            traces.append(self._polygon_trace(project.venue.polygon, "#4fc3f7", "Venue"))
+        if project.audience.polygon:
+            traces.append(self._polygon_trace(project.audience.polygon, "#aed581", "Audience"))
+        for source in variant.sources:
+            traces.append(
+                {
+                    "type": "scatter",
+                    "mode": "markers+text",
+                    "x": [source.position.x],
+                    "y": [source.position.y],
+                    "text": [source.name],
+                    "textposition": "top center",
+                    "marker": {"color": "#ffb74d", "size": 10, "symbol": "square"},
+                    "name": source.name,
+                    "hovertemplate": (
+                        f"{source.name}<br>x %{{x:.2f}} m<br>y %{{y:.2f}} m<extra></extra>"
+                    ),
+                }
+            )
+        return {
+            "data": traces,
+            "layout": {
+                "title": {
+                    "text": (
+                        f"{result.variant_name} — broadband coverage at "
+                        f"{project.venue.ear_height_m:g} m ear height"
+                    )
+                },
+                "xaxis": {"title": {"text": "x (m)"}},
+                "yaxis": {"title": {"text": "y (m)"}, "scaleanchor": "x", "scaleratio": 1},
+                "margin": {"l": 60, "r": 30, "t": 60, "b": 50},
+                "showlegend": False,
+                "uirevision": "coverage-run",
+                "plot_bgcolor": "#1e1e1e",
+                "paper_bgcolor": "#1e1e1e",
+                "font": {"color": "#dddddd"},
+            },
+            "config": {"scrollZoom": True, "displaylogo": False},
+        }
+
+    @staticmethod
+    def _polygon_trace(points: list[Point], color: str, name: str) -> dict:
+        closed = points + [points[0]]
+        return {
+            "type": "scatter",
+            "mode": "lines",
+            "x": [p.x for p in closed],
+            "y": [p.y for p in closed],
+            "line": {"color": color, "width": 2},
+            "name": name,
+            "hoverinfo": "skip",
+        }
+
+    def _refresh_heatmap_colors(self) -> None:
+        """Color-range edit: re-render the heatmap scale from the existing Result (no re-Run)."""
+        if self._result is not None and self._heatmap is not None:
+            self._heatmap.update_figure(self._build_figure(self._result))
 
     # -- Project file I/O --------------------------------------------------------
 
