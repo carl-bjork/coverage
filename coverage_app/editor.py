@@ -13,6 +13,10 @@ form widgets; the page calls refresh_from_project() when form widgets edit
 geometry, keeping both editing surfaces consistent. All pure geometry and
 SVG building lives in floorplan.py.
 
+The page owns the single Variant selection (one selector above this card);
+the editor follows it via build()/set_variant() and keeps no Variant
+selection state or dropdown of its own.
+
 Interaction model (validated in the throwaway prototype, rewritten here
 against the real Project schema):
 - Toolbar modes: Select / Draw Venue / Draw Audience / Place Source.
@@ -125,6 +129,21 @@ class _SourceRow:
     yaw_input: ui.number
 
 
+@dataclass
+class _Drag:
+    """An active canvas drag: what is dragged, plus the grab offset (move only).
+
+    grab_dx/grab_dy are the meters between the Source center and the cursor at
+    drag start (center minus cursor), added back during the drag so the marker
+    keeps its relative grab position instead of snapping to the cursor.
+    """
+
+    kind: Literal["move", "aim"]
+    source: Source
+    grab_dx: float = 0.0
+    grab_dy: float = 0.0
+
+
 class FloorPlanEditor:
     """The hybrid canvas + numeric-rows editor for one Project."""
 
@@ -136,7 +155,7 @@ class FloorPlanEditor:
         self._mode: Mode = Mode.SELECT
         self._draw_points: list[Point] = []
         self._selected: Source | None = None
-        self._drag: tuple[Literal["move", "aim"], Source] | None = None
+        self._drag: _Drag | None = None
         self._drag_moved = False
         self._updating = False  # guard against widget-update loops
         self._transform: CanvasTransform | None = None
@@ -166,8 +185,13 @@ class FloorPlanEditor:
 
     # -- building ---------------------------------------------------------------
 
-    def build(self, project: Project) -> None:
-        """Build the editor card for project (the page calls this on open/new/re-render)."""
+    def build(self, project: Project, variant: Variant | None) -> None:
+        """Build the editor card; variant is the page's single Variant selection.
+
+        The page owns the one Variant selector (rendered above this card) and
+        passes the selected Variant here; the editor keeps no selection state
+        or dropdown of its own and follows via build()/set_variant().
+        """
         if project is not self._project:
             # a different Project was opened: drop transient editing state
             self._mode = Mode.SELECT
@@ -175,28 +199,44 @@ class FloorPlanEditor:
             self._selected = None
             self._drag = None
         self._project = project
+        self._variant = variant
         if project.venue.outdoor and self._mode is Mode.DRAW_VENUE:
             self._mode = Mode.SELECT
             self._draw_points = []
-        if not any(v is self._variant for v in project.variants):
-            self._variant = project.variants[0] if project.variants else None
         self._drag = None
         self._reset_widgets()
         self._root = ui.card().classes("w-full")
         with self._root:
-            if self._variant is None:
-                # Zero-Variant Project: the form refuses to create this state
-                # (min 1 Variant), but a hand-edited file or direct mutation can
-                # reach it. Render a clear empty state instead of crashing on
-                # project.variants[0] (NiceGUI would swallow the IndexError and
-                # the editor card would silently disappear).
+            if variant is None:
+                # No Variant selected (zero-Variant Project): the form refuses
+                # to create this state (min 1 Variant), but a hand-edited file
+                # or direct mutation can reach it. Render a clear empty state
+                # instead of crashing — NiceGUI would swallow the error and the
+                # editor card would silently disappear.
                 self._selected = None
                 self._build_empty_state()
                 return
-            variant = self._variant
             if self._selected is not None and not any(s is self._selected for s in variant.sources):
                 self._selected = None
             self._build_content()
+
+    def set_variant(self, variant: Variant | None) -> None:
+        """Follow the page's Variant selection (the page owns the one selector)."""
+        if variant is self._variant:
+            return
+        self._variant = variant
+        self._selected = None
+        self._drag = None
+        if self._root is None or self._project is None:
+            return
+        if variant is None:
+            self._reset_widgets()
+            self._root.clear()
+            with self._root:
+                self._build_empty_state()
+            return
+        self._build_rows()
+        self._refresh_canvas(recompute=True)
 
     def _reset_widgets(self) -> None:
         """Drop references to widgets of a previous build (deleted with the old root)."""
@@ -228,12 +268,6 @@ class FloorPlanEditor:
         ).classes("text-caption")
         with ui.row().style("gap:14px;align-items:flex-start"):
             with ui.column().style("width:180px;gap:6px"):
-                ui.select(
-                    {v.name: v.name for v in project.variants},
-                    label="Variant",
-                    value=variant.name,
-                    on_change=lambda e: self._switch_variant(str(e.value)),
-                ).props("dense").mark("fp-variant")
                 self._mode_buttons = {}
                 for mode in Mode:
                     self._mode_buttons[mode] = (
@@ -425,20 +459,27 @@ class FloorPlanEditor:
             source, kind = self._hit_test(variant.sources, transform, e.image_x, e.image_y)
             self._select(source)
             if source is not None:
-                self._drag = (kind, source)
+                if kind == "move":
+                    # preserve the grab offset so the marker does not jump to
+                    # the cursor on grab (review fix)
+                    self._drag = _Drag(
+                        kind, source, source.position.x - world_x, source.position.y - world_y
+                    )
+                else:
+                    self._drag = _Drag(kind, source)
                 self._drag_moved = False
         elif event_type == "mousemove" and self._drag is not None:
             if e.buttons == 0:
                 # button was released outside the canvas: end the drag here
                 self._end_drag()
                 return
-            kind, source = self._drag
-            if kind == "move":
-                source.position.x = round(world_x, 2)
-                source.position.y = round(world_y, 2)
+            drag = self._drag
+            if drag.kind == "move":
+                drag.source.position.x = round(world_x + drag.grab_dx, 2)
+                drag.source.position.y = round(world_y + drag.grab_dy, 2)
             else:
-                source.aim.yaw_deg = round(
-                    yaw_toward(source.position.x, source.position.y, world_x, world_y), 1
+                drag.source.aim.yaw_deg = round(
+                    yaw_toward(drag.source.position.x, drag.source.position.y, world_x, world_y), 1
                 )
             self._drag_moved = True
             self._update_overlay()
@@ -515,19 +556,6 @@ class FloorPlanEditor:
         self._refresh_mode_buttons()
         self._update_hint()
         self._commit()
-
-    def _switch_variant(self, name: str) -> None:
-        project = self._project
-        if project is None:
-            return
-        variant = next((v for v in project.variants if v.name == name), None)
-        if variant is None or variant is self._variant:
-            return
-        self._variant = variant
-        self._selected = None
-        self._drag = None
-        self._build_rows()
-        self._refresh_canvas(recompute=True)
 
     def _select(self, source: Source | None) -> None:
         self._selected = source

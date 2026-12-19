@@ -106,6 +106,7 @@ class ProjectPage:
         self._presets_dir = presets_dir
         self._project: Project | None = None
         self._path: Path | None = None
+        self._canvas_variant: Variant | None = None  # the page's single Variant selection
         self._preset_error: str | None = None
         try:
             self._library = load_preset_library(presets_dir)
@@ -154,10 +155,36 @@ class ProjectPage:
 
     def _render_floorplan(self) -> None:
         self._floorplan_container.clear()
-        if self._project is None:
+        project = self._project
+        if project is None:
+            self._canvas_variant = None
             return
+        # One Variant selection state on the page: the form manages the
+        # Variants themselves, this single selector (placed once, above the
+        # editor card) chooses whose Sources the canvas edits.
+        if not any(v is self._canvas_variant for v in project.variants):
+            self._canvas_variant = project.variants[0] if project.variants else None
         with self._floorplan_container:
-            self.floorplan.build(self._project)
+            variant = self._canvas_variant
+            if variant is not None:
+                ui.select(
+                    {v.name: v.name for v in project.variants},
+                    label="Variant (edited on the canvas)",
+                    value=variant.name,
+                    on_change=lambda e: self._select_canvas_variant(str(e.value)),
+                ).props("dense").mark("page-variant")
+            self.floorplan.build(project, variant)
+
+    def _select_canvas_variant(self, name: str) -> None:
+        """The page's single Variant selector changed: the editor follows."""
+        project = self._project
+        if project is None:
+            return
+        variant = next((v for v in project.variants if v.name == name), None)
+        if variant is None:
+            return
+        self._canvas_variant = variant
+        self.floorplan.set_variant(variant)
 
     def _render_forms(self) -> None:
         self._form_container.clear()

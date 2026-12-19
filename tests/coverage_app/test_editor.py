@@ -134,6 +134,7 @@ async def test_editor_renders_for_new_project(page: tuple[ProjectPage, User]) ->
     await user.should_see("Close polygon")
     await user.should_see("No Sources yet")
     find_one(user, "fp-canvas")  # the SVG canvas exists
+    find_one(user, "page-variant")  # the page's single Variant selector
     assert project_page.floorplan.mode is Mode.SELECT
     assert project_page.floorplan.transform is not None
 
@@ -268,6 +269,36 @@ async def test_drag_source_updates_numbers_live(page: tuple[ProjectPage, User]) 
     assert source.position.x == pytest.approx(8.0, abs=0.01)
     canvas_mouse(user, "mouseup", *target_px)
     assert source.position.x == pytest.approx(8.0, abs=0.01)
+    assert source.position.y == pytest.approx(6.0, abs=0.01)
+
+
+@pytest.mark.anyio
+async def test_drag_preserves_grab_offset(page: tuple[ProjectPage, User]) -> None:
+    """Grabbing off-center must not snap the marker center to the cursor."""
+    project_page, user = page
+    await open_new_project(user)
+    project = project_page.project
+    assert project is not None
+    user.find(marker="fp-mode-add").click()
+    canvas_click_world(user, project_page, 5.0, 5.0)
+    user.find(marker="fp-mode-select").click()
+
+    transform = project_page.floorplan.transform
+    assert transform is not None
+    source = project.variants[0].sources[0]
+    cx, cy = transform.to_px(source.position.x, source.position.y)
+    # grab 9 px right of the marker center (inside the 15 px grab tolerance)
+    grab_px = (cx + 9.0, cy)
+    offset_m = 9.0 / transform.px_per_m
+    target_px = transform.to_px(8.0, 6.0)
+
+    canvas_mouse(user, "mousedown", *grab_px)
+    canvas_mouse(user, "mousemove", *target_px, buttons=1)
+    canvas_mouse(user, "mouseup", *target_px)
+
+    # the marker kept its relative grab position: center stays offset_m LEFT of
+    # the cursor (old behavior snapped the center onto the cursor at 8.0)
+    assert source.position.x == pytest.approx(8.0 - offset_m, abs=0.01)
     assert source.position.y == pytest.approx(6.0, abs=0.01)
 
 
@@ -528,13 +559,15 @@ async def test_editor_variant_switch_targets_other_variant(page: tuple[ProjectPa
     await open_new_project(user)
     project = project_page.project
     assert project is not None
+    await user.should_not_see(marker="fp-variant")  # no editor-owned dropdown anymore
     user.find("Add Variant").click()  # form button -> "Variant 2"
     await user.should_see("Variant 2")
 
     # NiceGUI's user simulation cannot replay a select's browser event (it maps
     # internal option indices), so set the value directly; this fires the same
-    # server-side change handlers as a browser selection.
-    find_one(user, "fp-variant").value = "Variant 2"
+    # server-side change handlers as a browser selection. The selector is the
+    # page's single Variant selection (review fix: no editor-owned duplicate).
+    find_one(user, "page-variant").value = "Variant 2"
     user.find(marker="fp-mode-add").click()
     canvas_click_world(user, project_page, 4.0, 4.0)
 
