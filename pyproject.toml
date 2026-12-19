@@ -31,9 +31,6 @@ select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
 
 [tool.mypy]
 ignore_missing_imports = true
-# TEMPORARY: legacy files predate the config; ticket 01 removes this exclude
-# together with the ones in .pre-commit-config.yaml.
-exclude = "(coverage_sim|compare_speakers)\\.py$|^tests/"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

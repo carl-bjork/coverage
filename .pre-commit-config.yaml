@@ -1,10 +1,6 @@
 # Gate agreed in AGENTS.md: ruff check --fix, ruff format, mypy, pytest.
 # Hooks run the tools from .venv (versions pinned by uv.lock), so no network
 # is needed at commit time.
-#
-# TEMPORARY: legacy files predate the ruff/mypy configs and are excluded
-# below. Ticket docs/tickets/01-engine-module.md reformats them and removes
-# these exclusions (here and in pyproject.toml [tool.mypy] exclude).
 repos:
   - repo: local
     hooks:
@@ -13,34 +9,16 @@ repos:
         entry: .venv/bin/ruff check --fix
         language: system
         types: [python]
-        exclude: |
-          (?x)^(
-            coverage_sim\.py|
-            compare_speakers\.py|
-            tests/.*
-          )$
       - id: ruff-format
         name: ruff format
         entry: .venv/bin/ruff format
         language: system
         types: [python]
-        exclude: |
-          (?x)^(
-            coverage_sim\.py|
-            compare_speakers\.py|
-            tests/.*
-          )$
       - id: mypy
         name: mypy
         entry: .venv/bin/mypy
         language: system
         types: [python]
-        exclude: |
-          (?x)^(
-            coverage_sim\.py|
-            compare_speakers\.py|
-            tests/.*
-          )$
       - id: pytest
         name: pytest (full suite)
         entry: .venv/bin/python -m pytest tests/ -q
