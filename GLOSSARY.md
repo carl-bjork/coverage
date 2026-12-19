@@ -9,11 +9,11 @@ The top-level unit of work: one **Venue** plus its **Variants** and shared setti
 _Avoid_: Session, workspace
 
 **Variant**:
-A named alternative design within a **Project** — same **Venue**, **Audience** and **Receivers**; may differ in **Sources** and simulation settings (target SPL, weighting, grid step, auto-aim). **Variants** are what gets compared.
+A named alternative design within a **Project** — same **Venue**, **Audience** and **Receivers**; may differ in **Sources** and simulation settings (target SPL, drive power, weighting, grid step, auto-aim). **Variants** are what gets compared.
 _Avoid_: Alternative, scenario, layout (as a standalone concept)
 
 **Venue**:
-The physical space: a polygon floor plan (plan view) plus one listener ear height — a single value per **Venue**. An outdoor **Venue** has no polygon — an unbounded ground plane.
+The physical space: a polygon floor plan (plan view), one listener ear height — a single value per **Venue** — and, for indoor Venues, a height (ceiling; the engine's room-height validation input at Run time). An outdoor **Venue** has no polygon and no height — an unbounded ground plane.
 _Avoid_: Room (implies walls and a rectangle)
 
 **Audience**:
@@ -25,11 +25,11 @@ A named discrete point where SPL is evaluated — noise emission at a neighbour'
 _Avoid_: Measurement point, probe
 
 **Model**:
-A datasheet preset for a loudspeaker: sensitivity, power ratings, directivity (today's `SPEAKER_PRESETS` entry).
-_Avoid_: Preset, speaker type, "model" meaning a placed box
+A datasheet preset for a loudspeaker: sensitivity, power ratings, directivity (today's `SPEAKER_PRESETS` entry). The file-based library of Models lives in `presets/` (one JSON file per Model, each carrying a `format_version` field) and is called the **preset library** — the accepted term for the storage concept; **Model** remains the domain concept.
+_Avoid_: Preset (unqualified, for the domain concept), speaker type, "model" meaning a placed box
 
 **Source**:
-A placed loudspeaker instance referencing a **Model**, with position, aim and drive power.
+A placed loudspeaker instance referencing a **Model**, with position and aim. (Drive power is a per-**Variant** setting, not per-Source.)
 _Avoid_: Speaker (ambiguous between preset and instance), "name" (today's config term for the instance)
 
 **Line Array**:
