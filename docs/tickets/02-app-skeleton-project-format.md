@@ -4,10 +4,21 @@
 
 **Blocked by:** 01 (Engine module + test port)
 
-**Status:** ready-for-agent
+**Status:** done — implemented on master, code-reviewed (Standards + Spec), review feedback resolved.
 
-- [ ] One command launches the app in a browser tab
-- [ ] Create a Project, fill in venue/audience/receivers/variant settings, save to disk, reopen — exact round-trip
-- [ ] Project file validated on load (`format_version` checked, clear error on unknown version)
-- [ ] Presets load from the `presets/` directory; a Source can reference a Model by name
-- [ ] No hidden code defaults: every Run input lives in the Project file + preset library
+- [x] One command launches the app in a browser tab
+- [x] Create a Project, fill in venue/audience/receivers/variant settings, save to disk, reopen — exact round-trip
+- [x] Project file validated on load (`format_version` checked, clear error on unknown version)
+- [x] Presets load from the `presets/` directory; a Source can reference a Model by name
+- [x] No hidden code defaults: every Run input lives in the Project file + preset library
+
+---
+
+**Delivery notes (from implementation + code review):**
+
+- Launch: `python app.py` (or `uv run python app.py`) → browser tab on port 8080 (`COVERAGE_PORT` / `COVERAGE_PRESETS_DIR` env overrides). App code in `coverage_app/` (project.py, models.py, jsonval.py, main.py, file_dialog.py); tests in `tests/coverage_app/`.
+- Server-side file dialogs are hand-built (`FileBrowserDialog` — NiceGUI 4.2 has no native server-side dialog; `ui.upload` is browser-side).
+- Schema decisions from review (user-confirmed): Venue carries `height_m` (required indoor, null outdoor) so the engine's ceiling validation keeps its input at Run time; drive power is one value per Variant (matching the engine's global `amp_power_w` + calibration semantics), not per-Source; `format_version` stays 1 (no Project files exist outside tests yet).
+- Run-validity rules enforced on load AND save: `summation: "coherent"` requires frequency bands; save refuses dangling Model references (open still warns); outdoor toggle is non-destructive — save is refused while polygon/height points are preserved in memory, clearing only via an explicit button.
+- GLOSSARY.md amended: "preset library"/`presets/` is the accepted storage term (Model stays the domain concept); Venue entry documents indoor height; drive power moved to the Variant entry.
+- 219 tests passing (82 engine + 137 app), incl. 9 `@pytest.mark.integration` end-to-end workflow tests via `nicegui.testing.User`. Gate green; launch smoke-verified (HTTP 200). The live Socket.IO browser-protocol drive from the first implementation round was not re-run after review fixes (approval-blocked); the integration tests exercise the same server-side handlers.
