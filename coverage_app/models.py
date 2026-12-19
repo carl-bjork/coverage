@@ -12,7 +12,6 @@ migration of all built-in presets are ticket 11.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,11 +20,13 @@ from .jsonval import (
     FormatError,
     check_format_version,
     fail,
+    load_json_file,
     optional_number,
     require_dict,
     require_key,
     require_number,
     require_str,
+    save_json_file,
 )
 
 FORMAT_VERSION = 1
@@ -188,15 +189,7 @@ class PresetLibrary:
 
 def load_model(path: Path) -> Model:
     """Read and validate one Model file; raises FormatError on any problem."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as e:
-        raise FormatError(f"{path}: cannot read file: {e}") from e
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise FormatError(f"{path}: invalid JSON: {e}") from e
-    return model_from_dict(data, source=str(path))
+    return model_from_dict(load_json_file(path), source=str(path))
 
 
 def save_model(model: Model, path: Path) -> None:
@@ -207,10 +200,7 @@ def save_model(model: Model, path: Path) -> None:
     """
     data = model_to_dict(model)
     model_from_dict(data, source=str(path))  # validate before writing
-    try:
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except OSError as e:
-        raise FormatError(f"{path}: cannot write file: {e}") from e
+    save_json_file(data, path)
 
 
 def load_preset_library(directory: Path) -> PresetLibrary:

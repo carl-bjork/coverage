@@ -25,6 +25,8 @@ from .file_dialog import FileBrowserDialog
 from .jsonval import FormatError
 from .models import PresetLibrary, load_preset_library
 from .project import (
+    SUMMATIONS,
+    WEIGHTINGS,
     Aim,
     Audience,
     Point,
@@ -36,10 +38,8 @@ from .project import (
     VariantSettings,
     Venue,
     default_variant_settings,
-    format_frequency_bands,
     load_project,
     new_project,
-    parse_frequency_bands,
     save_project,
     unresolved_model_names,
 )
@@ -48,12 +48,41 @@ log = logging.getLogger(__name__)
 
 DEFAULT_PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 
-WEIGHTING_OPTIONS = {"none": "none (unweighted)", "A": "A-weighted", "C": "C-weighted"}
-SUMMATION_OPTIONS = {
+# Allowed values come from project.py (single source); labels are presentation.
+WEIGHTING_LABELS = {"none": "none (unweighted)", "A": "A-weighted", "C": "C-weighted"}
+SUMMATION_LABELS = {
     "auto": "auto (coherent < 250 Hz in band mode)",
     "incoherent": "incoherent (power sum)",
     "coherent": "coherent (complex sum)",
 }
+WEIGHTING_OPTIONS = {value: WEIGHTING_LABELS[value] for value in WEIGHTINGS}
+SUMMATION_OPTIONS = {value: SUMMATION_LABELS[value] for value in SUMMATIONS}
+
+
+def parse_frequency_bands(text: str) -> list[float] | None:
+    """Parse a comma/space separated frequency list; empty text = broadband (None).
+
+    UI-form helper for the settings text input (lives here, not in project.py,
+    which changes only for file-format reasons).
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    parts = stripped.replace(",", " ").split()
+    try:
+        bands = [float(part) for part in parts]
+    except ValueError:
+        raise FormatError(
+            f'invalid frequency bands {text!r}: expected numbers like "63, 125, 250"'
+        ) from None
+    if any(band <= 0 for band in bands):
+        raise FormatError(f"invalid frequency bands {text!r}: frequencies must be > 0")
+    return bands
+
+
+def format_frequency_bands(bands: list[float] | None) -> str:
+    """Inverse of parse_frequency_bands for display in the settings form."""
+    return "" if bands is None else ", ".join(f"{band:g}" for band in bands)
 
 
 def create_main(presets_dir: Path = DEFAULT_PRESETS_DIR) -> Callable[[], None]:
@@ -129,7 +158,7 @@ class ProjectPage:
             ui.number("Height (m, indoor)", value=venue.height_m, min=0.0, step=0.5).props(
                 "clearable"
             ).bind_value(venue, "height_m")
-            self._render_polygon(venue, "polygon", "Venue polygon (plan view, m)")
+            self._render_polygon(venue.polygon, "Venue polygon (plan view, m)")
             if venue.outdoor:
                 if venue.polygon or venue.height_m is not None:
                     # Toggling outdoor is non-destructive: the indoor design stays in
@@ -159,10 +188,9 @@ class ProjectPage:
             ui.label(
                 "Project-level polygon where coverage metrics apply (shared by all Variants)."
             ).classes("text-caption")
-            self._render_polygon(audience, "polygon", "Audience polygon (plan view, m)")
+            self._render_polygon(audience.polygon, "Audience polygon (plan view, m)")
 
-    def _render_polygon(self, owner: Venue | Audience, attr: str, label: str) -> None:
-        points: list[Point] = getattr(owner, attr)
+    def _render_polygon(self, points: list[Point], label: str) -> None:
         ui.label(label).classes("text-subtitle2")
         for i, point in enumerate(points):
             with ui.row():
@@ -170,17 +198,15 @@ class ProjectPage:
                 ui.number("y (m)", value=point.y, step=0.1).bind_value(point, "y")
                 ui.button(
                     "Remove point",
-                    on_click=lambda _, o=owner, a=attr, i=i: self._remove_point(o, a, i),
+                    on_click=lambda _, pts=points, i=i: self._remove_point(pts, i),
                 )
-        ui.button("Add point", on_click=lambda _, o=owner, a=attr: self._add_point(o, a))
+        ui.button("Add point", on_click=lambda _, pts=points: self._add_point(pts))
 
-    def _add_point(self, owner: Venue | Audience, attr: str) -> None:
-        points: list[Point] = getattr(owner, attr)
+    def _add_point(self, points: list[Point]) -> None:
         points.append(Point(0.0, 0.0))
         self._render_editor()
 
-    def _remove_point(self, owner: Venue | Audience, attr: str, index: int) -> None:
-        points: list[Point] = getattr(owner, attr)
+    def _remove_point(self, points: list[Point], index: int) -> None:
         del points[index]
         self._render_editor()
 

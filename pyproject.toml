@@ -34,3 +34,6 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: end-to-end app workflow tests (per AGENTS.md: app workflows get integration tests)",
+]

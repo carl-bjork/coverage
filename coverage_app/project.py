@@ -12,16 +12,16 @@ Source, Model, Aim, Run.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .jsonval import (
     FormatError,
     check_format_version,
     fail,
+    load_json_file,
     optional_number,
     require_bool,
     require_dict,
@@ -30,13 +30,13 @@ from .jsonval import (
     require_list,
     require_number,
     require_str,
+    save_json_file,
 )
 
 FORMAT_VERSION = 1
 
 WEIGHTINGS = ("none", "A", "C")
 SUMMATIONS = ("auto", "incoherent", "coherent")
-SOURCE_TYPES = ("point",)  # 'line_array' arrives with ticket 07
 
 
 @dataclass
@@ -108,7 +108,7 @@ class Source:
     model: str
     position: Position
     aim: Aim
-    type: str = "point"
+    type: Literal["point"] = "point"  # 'line_array' arrives with ticket 07
 
 
 @dataclass
@@ -265,9 +265,13 @@ def _parse_receivers(data: Any, source: str, path: str) -> list[Receiver]:
 def _parse_source(data: Any, source: str, path: str) -> Source:
     d = require_dict(data, source, path)
     name = require_str(require_key(d, "name", source, f"{path}.name"), source, f"{path}.name")
-    source_type = require_enum(
-        require_key(d, "type", source, f"{path}.type"), source, f"{path}.type", SOURCE_TYPES
-    )
+    source_type = require_key(d, "type", source, f"{path}.type")
+    if source_type != "point":
+        fail(
+            source,
+            f"{path}.type",
+            f"expected 'point', got {source_type!r} (line arrays arrive with ticket 07)",
+        )
     model = require_str(require_key(d, "model", source, f"{path}.model"), source, f"{path}.model")
     pos = require_dict(
         require_key(d, "position", source, f"{path}.position"), source, f"{path}.position"
@@ -296,7 +300,7 @@ def _parse_source(data: Any, source: str, path: str) -> Source:
             f"{path}.aim.pitch_deg",
         ),
     )
-    return Source(name=name, model=model, position=position, aim=aim, type=source_type)
+    return Source(name=name, model=model, position=position, aim=aim, type="point")
 
 
 def _parse_bands(data: Any, source: str, path: str) -> list[float] | None:
@@ -534,15 +538,7 @@ def project_to_dict(project: Project) -> dict[str, Any]:
 
 def load_project(path: Path) -> Project:
     """Read and validate a Project file; raises FormatError on any problem."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as e:
-        raise FormatError(f"{path}: cannot read file: {e}") from e
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise FormatError(f"{path}: invalid JSON: {e}") from e
-    return project_from_dict(data, source=str(path))
+    return project_from_dict(load_json_file(path), source=str(path))
 
 
 def save_project(project: Project, path: Path, *, model_names: Collection[str]) -> None:
@@ -562,10 +558,7 @@ def save_project(project: Project, path: Path, *, model_names: Collection[str]) 
             f"{path}: Source references unknown Model(s): {', '.join(missing)}; "
             f"known Models: {sorted(model_names) or '(none)'}"
         )
-    try:
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except OSError as e:
-        raise FormatError(f"{path}: cannot write file: {e}") from e
+    save_json_file(data, path)
 
 
 # ---------------------------------------------------------------------------
@@ -613,25 +606,3 @@ def unresolved_model_names(project: Project, known_models: Collection[str]) -> l
     known = set(known_models)
     missing = {s.model for v in project.variants for s in v.sources if s.model not in known}
     return sorted(missing)
-
-
-def parse_frequency_bands(text: str) -> list[float] | None:
-    """Parse a comma/space separated frequency list; empty text = broadband (None)."""
-    stripped = text.strip()
-    if not stripped:
-        return None
-    parts = stripped.replace(",", " ").split()
-    try:
-        bands = [float(part) for part in parts]
-    except ValueError:
-        raise FormatError(
-            f'invalid frequency bands {text!r}: expected numbers like "63, 125, 250"'
-        ) from None
-    if any(band <= 0 for band in bands):
-        raise FormatError(f"invalid frequency bands {text!r}: frequencies must be > 0")
-    return bands
-
-
-def format_frequency_bands(bands: list[float] | None) -> str:
-    """Inverse of parse_frequency_bands for display in the settings form."""
-    return "" if bands is None else ", ".join(f"{band:g}" for band in bands)

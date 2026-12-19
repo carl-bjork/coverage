@@ -11,6 +11,8 @@ save, so the guarantee is value-exact round-trip, not byte-exact.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any, NoReturn
 
 
@@ -95,3 +97,23 @@ def check_format_version(data: dict[str, Any], source: str, supported: int) -> N
             "format_version",
             f"unknown format_version {version} (this app supports format_version {supported})",
         )
+
+
+def load_json_file(path: Path) -> Any:
+    """Read and parse a JSON file; raises FormatError naming the path on any problem."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise FormatError(f"{path}: cannot read file: {e}") from e
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise FormatError(f"{path}: invalid JSON: {e}") from e
+
+
+def save_json_file(data: Any, path: Path) -> None:
+    """Write a JSON document (indent 2, UTF-8, trailing newline); FormatError on failure."""
+    try:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError as e:
+        raise FormatError(f"{path}: cannot write file: {e}") from e

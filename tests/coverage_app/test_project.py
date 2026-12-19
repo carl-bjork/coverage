@@ -26,10 +26,8 @@ from coverage_app.project import (
     Variant,
     Venue,
     default_variant_settings,
-    format_frequency_bands,
     load_project,
     new_project,
-    parse_frequency_bands,
     project_from_dict,
     project_to_dict,
     save_project,
@@ -453,38 +451,3 @@ def test_unresolved_model_names_lists_missing_references() -> None:
 def test_unresolved_model_names_ignores_variants_without_sources() -> None:
     project = new_project()
     assert unresolved_model_names(project, []) == []
-
-
-# ---------------------------------------------------------------------------
-# Frequency band text parsing (settings form)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("", None),
-        ("   ", None),
-        ("63", [63.0]),
-        ("63, 125, 250", [63.0, 125.0, 250.0]),
-        ("63 125 250", [63.0, 125.0, 250.0]),
-    ],
-)
-def test_parse_frequency_bands(text: str, expected) -> None:
-    assert parse_frequency_bands(text) == expected
-
-
-def test_parse_frequency_bands_rejects_garbage() -> None:
-    with pytest.raises(FormatError, match="invalid frequency bands"):
-        parse_frequency_bands("1k")
-
-
-def test_parse_frequency_bands_rejects_non_positive() -> None:
-    with pytest.raises(FormatError, match="> 0"):
-        parse_frequency_bands("63, -125")
-
-
-def test_format_frequency_bands_round_trip() -> None:
-    assert format_frequency_bands(None) == ""
-    assert format_frequency_bands([63.0, 125.0]) == "63, 125"
-    assert parse_frequency_bands(format_frequency_bands([63.0, 125.0])) == [63.0, 125.0]

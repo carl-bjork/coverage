@@ -16,7 +16,8 @@ from nicegui.testing.user import User
 from nicegui.testing.user_interaction import UserInteraction
 from nicegui.testing.user_simulation import user_simulation
 
-from coverage_app.main import create_main
+from coverage_app.jsonval import FormatError
+from coverage_app.main import create_main, format_frequency_bands, parse_frequency_bands
 from coverage_app.models import Model, save_model
 from coverage_app.project import load_project, new_project, project_to_dict
 
@@ -76,6 +77,7 @@ async def test_page_loads_with_empty_state(user: User) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_create_save_reopen_round_trip(user: User, tmp_path: Path) -> None:
     await user.open("/")
     user.find("New Project").click()
@@ -119,6 +121,7 @@ async def test_create_save_reopen_round_trip(user: User, tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_open_rejects_unknown_format_version(user: User, tmp_path: Path) -> None:
     data = project_to_dict(new_project())
     data["format_version"] = 99
@@ -137,6 +140,7 @@ async def test_open_rejects_unknown_format_version(user: User, tmp_path: Path) -
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_open_warns_about_missing_model_reference(user: User, tmp_path: Path) -> None:
     data = project_to_dict(new_project())
     data["variants"][0]["sources"] = [
@@ -164,6 +168,7 @@ async def test_open_warns_about_missing_model_reference(user: User, tmp_path: Pa
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_save_refuses_dangling_model_reference(user: User, tmp_path: Path) -> None:
     """Open warns about a dangling Model reference; save refuses to write it."""
     data = project_to_dict(new_project())
@@ -196,6 +201,7 @@ async def test_save_refuses_dangling_model_reference(user: User, tmp_path: Path)
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_outdoor_toggle_preserves_polygon_and_height(user: User, tmp_path: Path) -> None:
     """Toggling outdoor is non-destructive: the indoor design survives round trips."""
     await user.open("/")
@@ -222,6 +228,7 @@ async def test_outdoor_toggle_preserves_polygon_and_height(user: User, tmp_path:
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_outdoor_save_requires_explicit_clearing(user: User, tmp_path: Path) -> None:
     """Outdoor + preserved indoor design in memory: save refuses until cleared explicitly."""
     await user.open("/")
@@ -256,6 +263,7 @@ async def test_outdoor_save_requires_explicit_clearing(user: User, tmp_path: Pat
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_add_receiver_and_source_then_save(user: User, tmp_path: Path) -> None:
     await user.open("/")
     user.find("New Project").click()
@@ -279,6 +287,7 @@ async def test_add_receiver_and_source_then_save(user: User, tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_save_with_invalid_value_shows_error_and_writes_nothing(
     user: User, tmp_path: Path
 ) -> None:
@@ -299,6 +308,7 @@ async def test_save_with_invalid_value_shows_error_and_writes_nothing(
 
 
 @pytest.mark.anyio
+@pytest.mark.integration
 async def test_save_dialog_cancel_writes_nothing(user: User, tmp_path: Path) -> None:
     await user.open("/")
     user.find("New Project").click()
@@ -317,3 +327,38 @@ async def test_preset_library_error_is_shown_on_the_page(tmp_path: Path) -> None
     async with user_simulation(root=create_main(presets)) as user:
         await user.open("/")
         await user.should_see("Preset library error")
+
+
+# ---------------------------------------------------------------------------
+# Frequency band text parsing (settings form helpers in coverage_app.main)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("", None),
+        ("   ", None),
+        ("63", [63.0]),
+        ("63, 125, 250", [63.0, 125.0, 250.0]),
+        ("63 125 250", [63.0, 125.0, 250.0]),
+    ],
+)
+def test_parse_frequency_bands(text: str, expected) -> None:
+    assert parse_frequency_bands(text) == expected
+
+
+def test_parse_frequency_bands_rejects_garbage() -> None:
+    with pytest.raises(FormatError, match="invalid frequency bands"):
+        parse_frequency_bands("1k")
+
+
+def test_parse_frequency_bands_rejects_non_positive() -> None:
+    with pytest.raises(FormatError, match="> 0"):
+        parse_frequency_bands("63, -125")
+
+
+def test_format_frequency_bands_round_trip() -> None:
+    assert format_frequency_bands(None) == ""
+    assert format_frequency_bands([63.0, 125.0]) == "63, 125"
+    assert parse_frequency_bands(format_frequency_bands([63.0, 125.0])) == [63.0, 125.0]
