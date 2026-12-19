@@ -7,8 +7,8 @@ reflections are modeled.
 ## Setup
 
 ```bash
-uv venv .venv && uv pip install --python .venv/bin/python numpy matplotlib pytest
-# or: python3 -m venv .venv && .venv/bin/pip install numpy matplotlib pytest
+uv sync                          # runtime + dev dependencies, per uv.lock
+.venv/bin/pre-commit install     # activate the commit gate (once per clone)
 ```
 
 ## Run
