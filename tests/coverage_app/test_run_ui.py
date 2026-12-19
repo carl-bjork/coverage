@@ -78,6 +78,17 @@ def canvas_mouse(user: User, event_type: str, px: float, py: float, buttons: int
     )
 
 
+def select_option(user: User, marker: str, option: str) -> None:
+    """Choose a ui.select option like the browser does: update:model-value with
+    {'value': <option index>, 'label': <label>} (a plain string would be treated
+    as a new-value entry, which plain selects reject)."""
+    select = find_one(user, marker)  # Any: the ui.select element
+    index = list(select.options).index(option)  # dict options keep their key order
+    user.find(marker=marker).trigger(
+        f"update:{select.VALUE_PROP}", {"value": index, "label": option}
+    )
+
+
 async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
     """Poll until the predicate holds (lets scheduled re-Run tasks execute)."""
     loop = asyncio.get_running_loop()
@@ -283,6 +294,51 @@ async def test_failing_run_notifies_and_keeps_previous_result_stale(
         )
     )
     await user.should_not_see(marker="run-stale")
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_variant_switch_clears_mismatched_result(page: tuple[ProjectPage, User]) -> None:
+    """Switching the page's Variant selector must not leave the old Variant's
+    Result displaying as up to date (review fix: re-render the Run card)."""
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)  # Variant A: Source + Result
+    assert project_page.result is not None
+    await user.should_see(marker="run-heatmap")
+    await user.should_see("Up to date")
+
+    user.find("Add Variant").click()
+    await wait_until(lambda: len(find_one(user, "page-variant").options) == 2)
+    select_option(user, "page-variant", "Variant 2")
+
+    # the old Variant's Result is invalidated and the Run card re-rendered at once
+    assert project_page.result is None
+    await user.should_not_see(marker="run-heatmap")
+    await user.should_not_see("Up to date")
+    await user.should_see("No Result yet")
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_source_name_edit_syncs_editor_without_resimulating(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """A Source name is not a Run input: the edit syncs the editor but must not
+    trigger a re-simulation (review fix)."""
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)
+    result_before = project_page.result
+    assert result_before is not None
+
+    set_value(user.find(marker="form-source-name-0"), "Main PA")
+
+    # let any (wrongly) scheduled re-Run execute, then compare
+    await asyncio.sleep(0.25)
+    assert project_page.result is result_before  # no re-simulation
+    source = project_page.project.variants[0].sources[0]  # type: ignore[union-attr]
+    assert source.name == "Main PA"
+    # the form↔editor sync still works: the canvas label follows the rename
+    assert "Main PA" in find_one(user, "fp-canvas").content
 
 
 @pytest.mark.anyio

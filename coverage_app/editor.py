@@ -10,8 +10,12 @@ The editor writes directly into the Project dataclasses, so the form-based
 editing on the same page and the Project file I/O keep working unchanged.
 After every discrete edit it invokes on_commit so the page can rebuild its
 form widgets; the page calls refresh_from_project() when form widgets edit
-geometry, keeping both editing surfaces consistent. All pure geometry and
-SVG building lives in floorplan.py.
+geometry, keeping both editing surfaces consistent. on_commit may return an
+awaitable, which the editor propagates unchanged to the framework-dispatched
+event handler (mouse/click/change) — NiceGUI's event dispatch runs returned
+awaitables exactly like any async handler, so the page re-simulates in the
+same event handler without scheduling tasks itself (spec ticket 12). All pure
+geometry and SVG building lives in floorplan.py.
 
 The page owns the single Variant selection (one selector above this card);
 the editor follows it via build()/set_variant() and keeps no Variant
@@ -42,7 +46,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from nicegui import ui
 from nicegui.events import MouseEventArguments
@@ -147,7 +151,7 @@ class _Drag:
 class FloorPlanEditor:
     """The hybrid canvas + numeric-rows editor for one Project."""
 
-    def __init__(self, library: PresetLibrary, on_commit: Callable[[], None]) -> None:
+    def __init__(self, library: PresetLibrary, on_commit: Callable[[], Any]) -> None:
         self._library = library
         self._on_commit = on_commit
         self._project: Project | None = None
@@ -435,7 +439,7 @@ class FloorPlanEditor:
                 return source, "aim"
         return nearest_source(sources, transform, px, py), "move"
 
-    def _on_mouse(self, e: MouseEventArguments) -> None:
+    def _on_mouse(self, e: MouseEventArguments) -> Any:
         project = self._project
         variant = self._variant
         transform = self._transform
@@ -450,8 +454,7 @@ class FloorPlanEditor:
             self._update_hint()
             return
         if event_type == "click" and self._mode is Mode.ADD:
-            self._add_source_at(world_x, world_y)
-            return
+            return self._add_source_at(world_x, world_y)
         if self._mode is not Mode.SELECT:
             return
 
@@ -471,8 +474,7 @@ class FloorPlanEditor:
         elif event_type == "mousemove" and self._drag is not None:
             if e.buttons == 0:
                 # button was released outside the canvas: end the drag here
-                self._end_drag()
-                return
+                return self._end_drag()
             drag = self._drag
             if drag.kind == "move":
                 drag.source.position.x = round(world_x + drag.grab_dx, 2)
@@ -485,17 +487,18 @@ class FloorPlanEditor:
             self._update_overlay()
             self._sync_row_values()  # numbers follow the drag live
         elif event_type == "mouseup" and self._drag is not None:
-            self._end_drag()
+            return self._end_drag()
         # plain clicks need no handling in Select mode: mousedown already selects
 
-    def _end_drag(self) -> None:
+    def _end_drag(self) -> Any:
         moved = self._drag_moved
         self._drag = None
         self._drag_moved = False
         if moved:
-            self._commit()  # discrete commit: window may need to grow, forms refresh
-        else:
-            self._update_overlay()
+            # discrete commit: window may need to grow, forms refresh
+            return self._commit()
+        self._update_overlay()
+        return None
 
     # -- editor actions ---------------------------------------------------------------
 
@@ -516,7 +519,7 @@ class FloorPlanEditor:
         self._update_hint()
         self._refresh_canvas(recompute=True)  # drawing margin changes the window
 
-    def _close_polygon(self) -> None:
+    def _close_polygon(self) -> Any:
         project = self._project
         if project is None:
             return
@@ -539,9 +542,9 @@ class FloorPlanEditor:
         self._mode = Mode.SELECT
         self._refresh_mode_buttons()
         self._update_hint()
-        self._commit()
+        return self._commit()
 
-    def _toggle_outdoor(self, value: bool) -> None:
+    def _toggle_outdoor(self, value: bool) -> Any:
         project = self._project
         if project is None:
             return
@@ -555,14 +558,14 @@ class FloorPlanEditor:
         self._drag = None
         self._refresh_mode_buttons()
         self._update_hint()
-        self._commit()
+        return self._commit()
 
     def _select(self, source: Source | None) -> None:
         self._selected = source
         self._update_overlay()
         self._sync_row_styles()
 
-    def _add_source_at(self, world_x: float, world_y: float) -> None:
+    def _add_source_at(self, world_x: float, world_y: float) -> Any:
         variant = self._variant
         if variant is None:
             return
@@ -575,9 +578,9 @@ class FloorPlanEditor:
         variant.sources.append(source)
         self._selected = source
         self._build_rows()
-        self._commit()
+        return self._commit()
 
-    def _delete_source(self, source: Source) -> None:
+    def _delete_source(self, source: Source) -> Any:
         variant = self._variant
         if variant is None:
             return
@@ -588,12 +591,12 @@ class FloorPlanEditor:
         if self._selected is source:
             self._selected = None
         self._build_rows()
-        self._commit()
+        return self._commit()
 
-    def _on_row_change(self, source: Source, field: str, value: float | None) -> None:
+    def _on_row_change(self, source: Source, field: str, value: float | None) -> Any:
         """Typing in a numeric row moves the marker (rows -> canvas direction)."""
         if self._updating or value is None:
-            return
+            return None
         if field == "x":
             source.position.x = float(value)
         elif field == "y":
@@ -601,7 +604,7 @@ class FloorPlanEditor:
         else:
             source.aim.yaw_deg = float(value)
         self._selected = source
-        self._commit()
+        return self._commit()
 
     @staticmethod
     def _next_source_name(variant: Variant) -> str:
@@ -613,12 +616,18 @@ class FloorPlanEditor:
 
     # -- sync helpers ------------------------------------------------------------------
 
-    def _commit(self) -> None:
-        """After a discrete edit: refresh canvas + rows, then let the page refresh forms."""
+    def _commit(self) -> Any:
+        """After a discrete edit: refresh canvas + rows, then invoke on_commit.
+
+        Returns on_commit's result unchanged so it propagates to the
+        framework-dispatched event handler (see module docstring) — the page
+        returns its re-Run coroutine from on_commit, and NiceGUI's event
+        dispatch runs it like any async handler.
+        """
         self._refresh_canvas(recompute=True)
         self._sync_row_values()
         self._sync_row_styles()
-        self._on_commit()
+        return self._on_commit()
 
     def _sync_row_values(self) -> None:
         """Push model values into the row widgets (canvas -> rows direction)."""

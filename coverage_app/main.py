@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Any
 
-from nicegui import background_tasks, ui
+from nicegui import ui
 from nicegui.elements.mixins.value_element import ValueElement
 from nicegui.events import ValueChangeEventArguments
 
@@ -194,7 +195,12 @@ class ProjectPage:
             self.floorplan.build(project, variant)
 
     def _select_canvas_variant(self, name: str) -> None:
-        """The page's single Variant selector changed: the editor follows."""
+        """The page's single Variant selector changed: the editor follows.
+
+        Re-renders the Run card immediately: the displayed Result belongs to the
+        previously selected Variant, and _render_run's identity invariant clears
+        it — a mismatched heatmap can never keep showing as up to date.
+        """
         project = self._project
         if project is None:
             return
@@ -203,6 +209,7 @@ class ProjectPage:
             return
         self._canvas_variant = variant
         self.floorplan.set_variant(variant)
+        self._render_run()
 
     def _render_forms(self) -> None:
         self._form_container.clear()
@@ -223,21 +230,32 @@ class ProjectPage:
         """Form value edit on geometric fields: refresh the floor-plan editor."""
         self.floorplan.refresh_from_project()
 
-    def _on_user_edit(self, element: ValueElement) -> None:
-        """Re-simulate on a genuine browser edit of a Run-input widget.
+    def _on_client_edit(self, element: ValueElement, handler: Callable[[], Any]) -> None:
+        """Run ``handler`` on a genuine browser edit of ``element``.
 
         Hooked on the raw 'update:<value-prop>' client event rather than
         on_value_change: the latter also fires when the binding refresh loop
         pushes model values into the widget (e.g. while the canvas drag is
-        still in progress), which must not trigger a Run — re-simulation is
-        update-on-release (spec ticket 12).
+        still in progress), which must not trigger the handler — re-simulation
+        is update-on-release (spec ticket 12). The handler's return value is
+        propagated to NiceGUI's event dispatch, which runs returned awaitables
+        exactly like any async event handler.
         """
-        element.on(f"update:{element.VALUE_PROP}", lambda _: self._request_resim())
+        element.on(f"update:{element.VALUE_PROP}", lambda _: handler())
 
-    def _bind_synced(self, element: ValueElement, target: object, prop: str) -> None:
-        """Bind a geometric form widget: refresh the editor and re-simulate on user edits."""
+    def _on_user_edit(self, element: ValueElement) -> None:
+        """Re-simulate on a genuine browser edit of a Run-input widget."""
+        self._on_client_edit(element, self._auto_resim)
+
+    def _bind_synced(
+        self, element: ValueElement, target: object, prop: str, *, run_input: bool = True
+    ) -> None:
+        """Bind a geometric form widget: refresh the editor on change; re-simulate
+        on user edits when the field is a Run input (False for e.g. Source names,
+        which the Run does not read but the canvas draws)."""
         element.bind_value(target, prop).on_value_change(self._sync_floorplan)
-        self._on_user_edit(element)
+        if run_input:
+            self._on_user_edit(element)
 
     def _bind_run(self, element: ValueElement, target: object, prop: str) -> None:
         """Bind a Run-input form widget and re-simulate on every user edit."""
@@ -247,7 +265,7 @@ class ProjectPage:
     def _bind_color(self, element: ValueElement, target: object, prop: str) -> None:
         """Bind a color-range widget: re-render the heatmap scale, no re-Run needed."""
         element.bind_value(target, prop)
-        element.on(f"update:{element.VALUE_PROP}", lambda _: self._refresh_heatmap_colors())
+        self._on_client_edit(element, self._refresh_heatmap_colors)
 
     def _render_venue(self, venue: Venue) -> None:
         with ui.card():
@@ -287,12 +305,12 @@ class ProjectPage:
                 else:
                     ui.label("Outdoor venue: no polygon, no height.").classes("text-caption")
 
-    def _clear_outdoor_venue_data(self, venue: Venue) -> None:
+    def _clear_outdoor_venue_data(self, venue: Venue) -> Coroutine[Any, Any, None] | None:
         """Explicit user action: drop polygon points and height (required to save outdoors)."""
         venue.polygon.clear()
         venue.height_m = None
         self._render_editor()
-        self._request_resim()
+        return self._auto_resim()
 
     def _render_audience(self, audience: Audience) -> None:
         with ui.card():
@@ -314,15 +332,15 @@ class ProjectPage:
                 )
         ui.button("Add point", on_click=lambda _, pts=points: self._add_point(pts))
 
-    def _add_point(self, points: list[Point]) -> None:
+    def _add_point(self, points: list[Point]) -> Coroutine[Any, Any, None] | None:
         points.append(Point(0.0, 0.0))
         self._render_editor()
-        self._request_resim()
+        return self._auto_resim()
 
-    def _remove_point(self, points: list[Point], index: int) -> None:
+    def _remove_point(self, points: list[Point], index: int) -> Coroutine[Any, Any, None] | None:
         del points[index]
         self._render_editor()
-        self._request_resim()
+        return self._auto_resim()
 
     # -- Receivers -------------------------------------------------------------
 
@@ -374,7 +392,13 @@ class ProjectPage:
 
     def _render_source(self, variant: Variant, source: Source, index: int) -> None:
         with ui.row():
-            self._bind_synced(ui.input("Name", value=source.name), source, "name")
+            # the name is not a Run input: keep the form↔editor sync, no re-sim
+            self._bind_synced(
+                ui.input("Name", value=source.name).mark(f"form-source-name-{index}"),
+                source,
+                "name",
+                run_input=False,
+            )
             options = {name: name for name in self._library.names}
             if source.model and source.model not in options:
                 options[source.model] = f"{source.model} (missing from library!)"
@@ -398,7 +422,7 @@ class ProjectPage:
             )
             ui.button("Remove", on_click=lambda _, v=variant, i=index: self._remove_source(v, i))
 
-    def _add_source(self, variant: Variant) -> None:
+    def _add_source(self, variant: Variant) -> Coroutine[Any, Any, None] | None:
         model = self._library.names[0] if self._library.names else ""
         n = len(variant.sources) + 1
         variant.sources.append(
@@ -410,12 +434,12 @@ class ProjectPage:
             )
         )
         self._render_editor()
-        self._request_resim()
+        return self._auto_resim()
 
-    def _remove_source(self, variant: Variant, index: int) -> None:
+    def _remove_source(self, variant: Variant, index: int) -> Coroutine[Any, Any, None] | None:
         del variant.sources[index]
         self._render_editor()
-        self._request_resim()
+        return self._auto_resim()
 
     def _add_variant(self) -> None:
         assert self._project is not None
@@ -508,41 +532,42 @@ class ProjectPage:
                 settings.auto_aim, "pitch_step_deg"
             )
 
-    def _on_bands_change(self, settings: VariantSettings, e: ValueChangeEventArguments) -> None:
+    def _on_bands_change(
+        self, settings: VariantSettings, e: ValueChangeEventArguments
+    ) -> Coroutine[Any, Any, None] | None:
         try:
             settings.frequency_bands_hz = parse_frequency_bands(str(e.value or ""))
         except FormatError as ex:
             ui.notify(str(ex), type="negative")
-            return
-        self._request_resim()  # band sweeps themselves are refused by the Run (ticket 10)
+            return None
+        # band sweeps themselves are refused by the Run (ticket 10)
+        return self._auto_resim()
 
     # -- Run / Result (ticket 04) ------------------------------------------------
 
-    def _on_editor_commit(self) -> None:
+    def _on_editor_commit(self) -> Coroutine[Any, Any, None] | None:
         """Editor discrete commit (drag release, row edit, polygon close, add/delete):
-        refresh the forms and re-simulate (ephemeral Result, update-on-release)."""
+        refresh the forms, then re-simulate in the same event handler. The editor
+        propagates the returned coroutine to the framework-dispatched handler,
+        which runs it exactly like the Simulate button's async handler."""
         self._refresh_forms()
-        self._request_resim()
+        return self._auto_resim()
 
-    def _request_resim(self) -> None:
-        """Schedule an ephemeral re-Run of the selected Variant after an edit.
+    def _auto_resim(self) -> Coroutine[Any, Any, None] | None:
+        """The automatic re-Run as a coroutine, returned to the event dispatch.
 
-        Called from sync commit points (editor on_commit, form client events).
-        The Run itself still executes synchronously inside the scheduled
-        handler — spec ticket 12: no background compute, no process pool. The
-        task only defers the compute past the current handler so the
-        "Simulating…" label can render first (the handler yields once). The
-        run container is passed as the task context so UI calls inside the
-        task (ui.notify on failure, element creation) resolve their slot and
-        client — without it NiceGUI raises "current slot cannot be determined".
+        Spec ticket 12: Runs execute synchronously in the UI event handler — no
+        background tasks, no process pool, no result routing. Trigger points
+        (editor on_commit, form client events, structural buttons) RETURN this
+        coroutine instead of scheduling it; NiceGUI's event dispatch awaits
+        handler coroutines itself, exactly like the Simulate button. The handler
+        sets the "Simulating…" label, yields once (asyncio.sleep(0)) so it
+        renders, then computes synchronously — the blocked event loop means Runs
+        cannot overlap by construction. Returns None when there is nothing to run.
         """
-        if self._project is None or self._canvas_variant is None or self._run_container is None:
-            return
-        background_tasks.create(
-            self._run_selected_variant(),
-            name="coverage-auto-resim",
-            context=self._run_container,
-        )
+        if self._project is None or self._canvas_variant is None:
+            return None
+        return self._run_selected_variant()
 
     async def _simulate(self) -> None:
         """Simulate button: a fresh Run of the selected Variant.
