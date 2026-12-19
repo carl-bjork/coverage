@@ -11,7 +11,24 @@ uv sync                          # runtime + dev dependencies, per uv.lock
 .venv/bin/pre-commit install     # activate the commit gate (once per clone)
 ```
 
-## Run
+## Web app (the product; the CLI below is being retired ticket-by-ticket)
+
+```bash
+uv run python app.py             # or: .venv/bin/python app.py
+```
+
+One command starts the NiceGUI server and opens a browser tab (default port
+8080; override with `COVERAGE_PORT`, avoid 8765/8766). `COVERAGE_PRESETS_DIR`
+overrides the Model library location (default `presets/`).
+
+Current state (ticket 02): Project file I/O — create/open/save Project JSON
+files through server-side file-browser dialogs, with form editing of the
+Venue, Audience, Receivers and Variants (Sources + all simulation settings).
+Project files (`format_version: 1`) are fully self-describing; loudspeaker
+Models live as JSON files in `presets/` and are referenced by name from
+Sources. Floor-plan canvas editing, Runs and heatmaps are later tickets.
+
+## Run (legacy CLI)
 
 ```bash
 .venv/bin/python coverage_sim.py config_example.json --outdir output

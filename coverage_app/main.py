@@ -1,0 +1,383 @@
+"""Coverage app main page — ticket 02: app skeleton + Project file I/O.
+
+Launch story (spec ticket 03): one command (`python app.py`) opens a browser
+tab via ui.run(); Project files are real files on disk, opened/saved through
+the server-side file browser dialog in file_dialog.py.
+
+The page edits every part of the Project (Venue, Audience, Receivers,
+Variants with Sources and all simulation settings) through plain form widgets
+bound to the Project dataclasses; geometric canvas editing is ticket 03.
+Structural changes (add/remove rows, open/new) re-render the form; value
+edits flow into the dataclasses via NiceGUI bindings, and saving validates
+the whole Project before writing.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from pathlib import Path
+
+from nicegui import ui
+from nicegui.events import ValueChangeEventArguments
+
+from .file_dialog import FileBrowserDialog
+from .jsonval import FormatError
+from .models import PresetLibrary, load_preset_library
+from .project import (
+    Aim,
+    Audience,
+    Point,
+    Position,
+    Project,
+    Receiver,
+    Source,
+    Variant,
+    VariantSettings,
+    Venue,
+    default_variant_settings,
+    format_frequency_bands,
+    load_project,
+    new_project,
+    parse_frequency_bands,
+    save_project,
+    unresolved_model_names,
+)
+
+log = logging.getLogger(__name__)
+
+DEFAULT_PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
+
+WEIGHTING_OPTIONS = {"none": "none (unweighted)", "A": "A-weighted", "C": "C-weighted"}
+SUMMATION_OPTIONS = {
+    "auto": "auto (coherent < 250 Hz in band mode)",
+    "incoherent": "incoherent (power sum)",
+    "coherent": "coherent (complex sum)",
+}
+
+
+def create_main(presets_dir: Path = DEFAULT_PRESETS_DIR) -> Callable[[], None]:
+    """Return the root page function, using the Model library in presets_dir."""
+
+    def main() -> None:
+        ProjectPage(presets_dir).build()
+
+    return main
+
+
+class ProjectPage:
+    """The single-page app: Project file I/O plus form editing of all Project data."""
+
+    def __init__(self, presets_dir: Path) -> None:
+        self._presets_dir = presets_dir
+        self._project: Project | None = None
+        self._path: Path | None = None
+        self._preset_error: str | None = None
+        try:
+            self._library = load_preset_library(presets_dir)
+        except FormatError as e:
+            log.warning("Preset library failed to load: %s", e)
+            self._library = PresetLibrary({})
+            self._preset_error = str(e)
+
+    # -- page structure ------------------------------------------------------
+
+    def build(self) -> None:
+        ui.label("Coverage").classes("text-h4")
+        if self._preset_error is not None:
+            ui.label(f"Preset library error: {self._preset_error}").classes("text-negative")
+        else:
+            names = ", ".join(self._library.names) or "(none)"
+            ui.label(f"Model library ({self._presets_dir}): {names}").classes("text-caption")
+        with ui.row():
+            ui.button("New Project", on_click=self._new_project)
+            ui.button("Open Project…", on_click=self._open_project)
+            ui.button("Save", on_click=self._save).mark("toolbar-save")
+            ui.button("Save As…", on_click=self._save_as)
+        self._path_label = ui.label("").classes("text-caption")
+        self._editor = ui.column().classes("w-full")
+        self._update_path_label()
+        self._render_editor()
+
+    def _update_path_label(self) -> None:
+        self._path_label.text = f"File: {self._path}" if self._path else "File: (unsaved)"
+
+    def _render_editor(self) -> None:
+        self._editor.clear()
+        with self._editor:
+            if self._project is None:
+                ui.label("No Project open — create a new Project or open one from disk.")
+                return
+            project = self._project
+            ui.input("Project name", value=project.name).bind_value(project, "name")
+            self._render_venue(project.venue)
+            self._render_audience(project.audience)
+            self._render_receivers(project)
+            self._render_variants(project)
+
+    # -- Venue / Audience ------------------------------------------------------
+
+    def _render_venue(self, venue: Venue) -> None:
+        with ui.card():
+            ui.label("Venue").classes("text-h6")
+            ui.checkbox(
+                "Outdoor venue (no polygon — unbounded ground plane)", value=venue.outdoor
+            ).bind_value(venue, "outdoor").on_value_change(lambda _: self._on_outdoor_toggle(venue))
+            ui.number("Ear height (m)", value=venue.ear_height_m, min=0.0, step=0.1).bind_value(
+                venue, "ear_height_m"
+            )
+            if venue.outdoor:
+                ui.label("Outdoor venue: no polygon.").classes("text-caption")
+            else:
+                self._render_polygon(venue, "polygon", "Venue polygon (plan view, m)")
+
+    def _on_outdoor_toggle(self, venue: Venue) -> None:
+        # An outdoor Venue has no polygon (schema rule); switching to outdoor
+        # drops the polygon points so the Project stays valid.
+        if venue.outdoor:
+            venue.polygon.clear()
+        self._render_editor()
+
+    def _render_audience(self, audience: Audience) -> None:
+        with ui.card():
+            ui.label("Audience").classes("text-h6")
+            ui.label(
+                "Project-level polygon where coverage metrics apply (shared by all Variants)."
+            ).classes("text-caption")
+            self._render_polygon(audience, "polygon", "Audience polygon (plan view, m)")
+
+    def _render_polygon(self, owner: Venue | Audience, attr: str, label: str) -> None:
+        points: list[Point] = getattr(owner, attr)
+        ui.label(label).classes("text-subtitle2")
+        for i, point in enumerate(points):
+            with ui.row():
+                ui.number("x (m)", value=point.x, step=0.1).bind_value(point, "x")
+                ui.number("y (m)", value=point.y, step=0.1).bind_value(point, "y")
+                ui.button(
+                    "Remove point",
+                    on_click=lambda _, o=owner, a=attr, i=i: self._remove_point(o, a, i),
+                )
+        ui.button("Add point", on_click=lambda _, o=owner, a=attr: self._add_point(o, a))
+
+    def _add_point(self, owner: Venue | Audience, attr: str) -> None:
+        points: list[Point] = getattr(owner, attr)
+        points.append(Point(0.0, 0.0))
+        self._render_editor()
+
+    def _remove_point(self, owner: Venue | Audience, attr: str, index: int) -> None:
+        points: list[Point] = getattr(owner, attr)
+        del points[index]
+        self._render_editor()
+
+    # -- Receivers -------------------------------------------------------------
+
+    def _render_receivers(self, project: Project) -> None:
+        with ui.card():
+            ui.label("Receivers").classes("text-h6")
+            for i, receiver in enumerate(project.receivers):
+                with ui.row():
+                    ui.input("Name", value=receiver.name).bind_value(receiver, "name")
+                    ui.number("x (m)", value=receiver.x, step=0.1).bind_value(receiver, "x")
+                    ui.number("y (m)", value=receiver.y, step=0.1).bind_value(receiver, "y")
+                    ui.number("Limit (dB, empty = none)", value=receiver.limit_db, step=1.0).props(
+                        "clearable"
+                    ).bind_value(receiver, "limit_db")
+                    ui.button("Remove", on_click=lambda _, i=i: self._remove_receiver(i))
+            ui.button("Add Receiver", on_click=self._add_receiver)
+
+    def _add_receiver(self) -> None:
+        assert self._project is not None
+        n = len(self._project.receivers) + 1
+        self._project.receivers.append(Receiver(name=f"Receiver {n}", x=0.0, y=0.0))
+        self._render_editor()
+
+    def _remove_receiver(self, index: int) -> None:
+        assert self._project is not None
+        del self._project.receivers[index]
+        self._render_editor()
+
+    # -- Variants --------------------------------------------------------------
+
+    def _render_variants(self, project: Project) -> None:
+        with ui.card():
+            ui.label("Variants").classes("text-h6")
+            for i, variant in enumerate(project.variants):
+                self._render_variant(variant, i)
+            ui.button("Add Variant", on_click=self._add_variant)
+
+    def _render_variant(self, variant: Variant, index: int) -> None:
+        with ui.card().classes("w-full"):
+            with ui.row():
+                ui.input("Variant name", value=variant.name).bind_value(variant, "name")
+                ui.button("Remove Variant", on_click=lambda _, i=index: self._remove_variant(i))
+            ui.label("Sources").classes("text-subtitle1")
+            for j, source in enumerate(variant.sources):
+                self._render_source(variant, source, j)
+            ui.button("Add Source", on_click=lambda _, v=variant: self._add_source(v))
+            ui.label("Simulation settings").classes("text-subtitle1")
+            self._render_settings(variant.settings)
+
+    def _render_source(self, variant: Variant, source: Source, index: int) -> None:
+        with ui.row():
+            ui.input("Name", value=source.name).bind_value(source, "name")
+            options = {name: name for name in self._library.names}
+            if source.model and source.model not in options:
+                options[source.model] = f"{source.model} (missing from library!)"
+            ui.select(options, label="Model", value=source.model).bind_value(source, "model")
+            ui.number("x (m)", value=source.position.x, step=0.1).bind_value(source.position, "x")
+            ui.number("y (m)", value=source.position.y, step=0.1).bind_value(source.position, "y")
+            ui.number("z (m)", value=source.position.z, step=0.1).bind_value(source.position, "z")
+            ui.number("Yaw (deg)", value=source.aim.yaw_deg, step=1.0).bind_value(
+                source.aim, "yaw_deg"
+            )
+            ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0).bind_value(
+                source.aim, "pitch_deg"
+            )
+            ui.number("Power (W)", value=source.power_w, min=0.0, step=10.0).bind_value(
+                source, "power_w"
+            )
+            ui.button("Remove", on_click=lambda _, v=variant, i=index: self._remove_source(v, i))
+
+    def _add_source(self, variant: Variant) -> None:
+        model = self._library.names[0] if self._library.names else ""
+        n = len(variant.sources) + 1
+        variant.sources.append(
+            Source(
+                name=f"Source {n}",
+                model=model,
+                position=Position(0.0, 0.0, 6.0),
+                aim=Aim(yaw_deg=0.0, pitch_deg=0.0),
+                power_w=100.0,
+            )
+        )
+        self._render_editor()
+
+    def _remove_source(self, variant: Variant, index: int) -> None:
+        del variant.sources[index]
+        self._render_editor()
+
+    def _add_variant(self) -> None:
+        assert self._project is not None
+        n = len(self._project.variants) + 1
+        self._project.variants.append(
+            Variant(name=f"Variant {n}", sources=[], settings=default_variant_settings())
+        )
+        self._render_editor()
+
+    def _remove_variant(self, index: int) -> None:
+        assert self._project is not None
+        del self._project.variants[index]
+        self._render_editor()
+
+    # -- simulation settings ----------------------------------------------------
+
+    def _render_settings(self, settings: VariantSettings) -> None:
+        with ui.grid(columns=4).classes("w-full"):
+            ui.number("Target SPL (dB)", value=settings.target_spl_db, step=1.0).bind_value(
+                settings, "target_spl_db"
+            )
+            ui.select(WEIGHTING_OPTIONS, label="Weighting", value=settings.weighting).bind_value(
+                settings, "weighting"
+            )
+            ui.number("Grid step (m)", value=settings.grid_step_m, min=0.01, step=0.1).bind_value(
+                settings, "grid_step_m"
+            )
+            ui.select(SUMMATION_OPTIONS, label="Summation", value=settings.summation).bind_value(
+                settings, "summation"
+            )
+            ui.number("Color min (dB)", value=settings.color_range_min_db, step=1.0).bind_value(
+                settings, "color_range_min_db"
+            )
+            ui.number("Color max (dB)", value=settings.color_range_max_db, step=1.0).bind_value(
+                settings, "color_range_max_db"
+            )
+            ui.number(
+                "Air absorption (dB/m)", value=settings.air_absorption_db_per_m, min=0.0, step=0.001
+            ).bind_value(settings, "air_absorption_db_per_m")
+            ui.number(
+                "Calibrate avg (dB, empty = off)", value=settings.calibrate_avg_db, step=1.0
+            ).props("clearable").bind_value(settings, "calibrate_avg_db")
+        ui.input(
+            "Frequency bands (Hz, empty = broadband)",
+            value=format_frequency_bands(settings.frequency_bands_hz),
+        ).on_value_change(lambda e, s=settings: self._on_bands_change(s, e))
+        with ui.row().classes("items-center"):
+            ui.label("Auto-aim pitch sweep (deg):").classes("text-caption")
+            ui.number(
+                "min", value=settings.auto_aim.pitch_min_deg, min=0.0, max=90.0, step=1.0
+            ).bind_value(settings.auto_aim, "pitch_min_deg")
+            ui.number(
+                "max", value=settings.auto_aim.pitch_max_deg, min=0.0, max=90.0, step=1.0
+            ).bind_value(settings.auto_aim, "pitch_max_deg")
+            ui.number("step", value=settings.auto_aim.pitch_step_deg, min=0.1, step=0.5).bind_value(
+                settings.auto_aim, "pitch_step_deg"
+            )
+
+    def _on_bands_change(self, settings: VariantSettings, e: ValueChangeEventArguments) -> None:
+        try:
+            settings.frequency_bands_hz = parse_frequency_bands(str(e.value or ""))
+        except FormatError as ex:
+            ui.notify(str(ex), type="negative")
+
+    # -- Project file I/O --------------------------------------------------------
+
+    def _new_project(self) -> None:
+        self._project = new_project()
+        self._path = None
+        self._update_path_label()
+        self._render_editor()
+
+    def _open_project(self) -> None:
+        start = self._path.parent if self._path else Path.home()
+        FileBrowserDialog(
+            title="Open Project", mode="open", start_dir=start, on_select=self._do_open
+        )
+
+    def _do_open(self, path: Path) -> None:
+        try:
+            project = load_project(path)
+        except FormatError as e:
+            ui.notify(str(e), type="negative")
+            return
+        self._project = project
+        self._path = path
+        self._update_path_label()
+        self._render_editor()
+        missing = unresolved_model_names(project, self._library.names)
+        if missing:
+            ui.notify(
+                f"Opened {path.name}, but Model reference(s) missing from the library: "
+                f"{', '.join(missing)}",
+                type="warning",
+            )
+        else:
+            ui.notify(f"Opened {path.name}", type="positive")
+
+    def _save(self) -> None:
+        if self._project is None:
+            ui.notify("No Project open", type="warning")
+            return
+        if self._path is None:
+            self._save_as()
+            return
+        self._do_save(self._path)
+
+    def _save_as(self) -> None:
+        if self._project is None:
+            ui.notify("No Project open", type="warning")
+            return
+        start = self._path.parent if self._path else Path.home()
+        FileBrowserDialog(
+            title="Save Project As", mode="save", start_dir=start, on_select=self._do_save
+        )
+
+    def _do_save(self, path: Path) -> None:
+        assert self._project is not None
+        try:
+            save_project(self._project, path)
+        except FormatError as e:
+            ui.notify(str(e), type="negative")
+            return
+        self._path = path
+        self._update_path_label()
+        ui.notify(f"Saved {path.name}", type="positive")

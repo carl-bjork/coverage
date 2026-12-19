@@ -1,0 +1,243 @@
+"""UI smoke tests for the Coverage app (ticket 02) via nicegui.testing.User.
+
+Runs the real page (coverage_app.main.create_main) in NiceGUI's user
+simulation: no browser, no server socket, but the full server-side element
+tree, event handlers, bindings and dialogs. Value edits go through the same
+'update:<value-prop>' events the browser sends.
+"""
+
+import json
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from nicegui.testing.user import User
+from nicegui.testing.user_interaction import UserInteraction
+from nicegui.testing.user_simulation import user_simulation
+
+from coverage_app.main import create_main
+from coverage_app.models import Model, save_model
+from coverage_app.project import load_project, new_project, project_to_dict
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _write_seed_model(directory: Path, name: str = "TestBox") -> None:
+    save_model(
+        Model(
+            name=name,
+            sensitivity_db=98.0,
+            power_w=300.0,
+            peak_power_w=1200.0,
+            max_spl_continuous_db=122.0,
+            max_spl_peak_db=128.0,
+            datasheet_max_spl_db=128.0,
+            pattern_h_deg=90.0,
+            pattern_v_deg=50.0,
+            lf_f10_hz=55.0,
+            pattern_full_hz=1000.0,
+            pattern_omni_hz=125.0,
+            band_max_spl_db=None,
+        ),
+        directory / f"{name}.json",
+    )
+
+
+def set_value(interaction: UserInteraction, value: Any) -> None:
+    """Set a value element's value through its browser event (exactly one element expected)."""
+    elements = list(interaction.elements)
+    assert len(elements) == 1, f"expected exactly one element, got {len(elements)}"
+    element = elements[0]
+    interaction.trigger(f"update:{element.VALUE_PROP}", value)
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+async def user(tmp_path: Path) -> AsyncGenerator[User]:
+    presets = tmp_path / "presets"
+    presets.mkdir()
+    _write_seed_model(presets)
+    async with user_simulation(root=create_main(presets)) as simulation:
+        yield simulation
+
+
+@pytest.mark.anyio
+async def test_page_loads_with_empty_state(user: User) -> None:
+    await user.open("/")
+    await user.should_see("No Project open")
+    await user.should_see("New Project")
+    await user.should_see("Open Project")
+    await user.should_see("TestBox")  # Model library caption
+
+
+@pytest.mark.anyio
+async def test_create_save_reopen_round_trip(user: User, tmp_path: Path) -> None:
+    await user.open("/")
+    user.find("New Project").click()
+    await user.should_see("Venue")
+    set_value(user.find("Project name"), "My Hall")
+    await user.should_see("My Hall")
+
+    # Save (no path yet) -> Save As dialog -> choose tmp_path/hall.json
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    set_value(user.find(marker="file-dialog-name"), "hall.json")
+    user.find(marker="file-dialog-confirm").click()
+    path = tmp_path / "hall.json"
+    assert path.exists(), "project file was not written"
+
+    # The saved file is a valid Project with the edited name
+    saved = load_project(path)
+    assert saved.name == "My Hall"
+
+    # Reopen through the Open dialog and check the name survived the round trip
+    user.find("New Project").click()
+    user.find("Open Project…").click()
+    await user.should_see("Open Project")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    user.find(marker="file-dialog-entry", content="hall.json").click()
+    await user.should_see("My Hall")
+    assert any("Opened hall.json" in message for message in user.notify.messages)
+
+    # Saving again goes straight to the same file (no dialog)
+    set_value(user.find("Project name"), "My Hall renamed")
+    user.find(marker="toolbar-save").click()
+    assert any("Saved hall.json" in message for message in user.notify.messages)
+    assert load_project(path).name == "My Hall renamed"
+
+
+@pytest.mark.anyio
+async def test_open_rejects_unknown_format_version(user: User, tmp_path: Path) -> None:
+    data = project_to_dict(new_project())
+    data["format_version"] = 99
+    path = tmp_path / "future.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    await user.open("/")
+    user.find("Open Project…").click()
+    await user.should_see("Open Project")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    user.find(marker="file-dialog-entry", content="future.json").click()
+
+    assert any("unknown format_version 99" in message for message in user.notify.messages)
+    await user.should_see("No Project open")  # nothing was loaded
+
+
+@pytest.mark.anyio
+async def test_open_warns_about_missing_model_reference(user: User, tmp_path: Path) -> None:
+    data = project_to_dict(new_project())
+    data["variants"][0]["sources"] = [
+        {
+            "name": "Main",
+            "type": "point",
+            "model": "GhostBox",
+            "position": {"x": 0, "y": 0, "z": 6},
+            "aim": {"yaw_deg": 0, "pitch_deg": 10},
+            "power_w": 300,
+        }
+    ]
+    path = tmp_path / "ghost.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    await user.open("/")
+    user.find("Open Project…").click()
+    await user.should_see("Open Project")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    user.find(marker="file-dialog-entry", content="ghost.json").click()
+
+    # the Project opens, but the dangling Model reference is surfaced
+    await user.should_see("Untitled Project")
+    assert any("GhostBox" in message for message in user.notify.messages)
+
+
+@pytest.mark.anyio
+async def test_outdoor_venue_toggle_and_save(user: User, tmp_path: Path) -> None:
+    await user.open("/")
+    user.find("New Project").click()
+    await user.should_see("Venue polygon")
+    user.find("Outdoor venue").click()
+    await user.should_not_see("Venue polygon")
+
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    set_value(user.find(marker="file-dialog-name"), "outdoor.json")
+    user.find(marker="file-dialog-confirm").click()
+
+    saved = load_project(tmp_path / "outdoor.json")
+    assert saved.venue.outdoor is True
+    assert saved.venue.polygon == []
+
+
+@pytest.mark.anyio
+async def test_add_receiver_and_source_then_save(user: User, tmp_path: Path) -> None:
+    await user.open("/")
+    user.find("New Project").click()
+    user.find("Add Receiver").click()
+    await user.should_see("Receiver 1")
+    user.find("Add Source").click()
+    await user.should_see("Source 1")
+
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    set_value(user.find(marker="file-dialog-name"), "rows.json")
+    user.find(marker="file-dialog-confirm").click()
+
+    saved = load_project(tmp_path / "rows.json")
+    assert [r.name for r in saved.receivers] == ["Receiver 1"]
+    assert [s.name for s in saved.variants[0].sources] == ["Source 1"]
+    assert saved.variants[0].sources[0].model == "TestBox"  # first library Model preselected
+
+
+@pytest.mark.anyio
+async def test_save_with_invalid_value_shows_error_and_writes_nothing(
+    user: User, tmp_path: Path
+) -> None:
+    await user.open("/")
+    user.find("New Project").click()
+    # clear the ear height number input -> binds None -> save validation must catch it
+    set_value(user.find("Ear height"), None)
+
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    set_value(user.find(marker="file-dialog-name"), "invalid.json")
+    user.find(marker="file-dialog-confirm").click()
+
+    assert any("ear_height_m" in message for message in user.notify.messages)
+    assert not (tmp_path / "invalid.json").exists()
+
+
+@pytest.mark.anyio
+async def test_save_dialog_cancel_writes_nothing(user: User, tmp_path: Path) -> None:
+    await user.open("/")
+    user.find("New Project").click()
+    user.find(marker="toolbar-save").click()
+    await user.should_see("Save Project As")
+    user.find(marker="file-dialog-cancel").click()
+    await user.should_not_see("Save Project As")
+    assert list(tmp_path.glob("*.json")) == []  # no project file written
+
+
+@pytest.mark.anyio
+async def test_preset_library_error_is_shown_on_the_page(tmp_path: Path) -> None:
+    presets = tmp_path / "presets"
+    presets.mkdir()
+    (presets / "bad.json").write_text("{oops", encoding="utf-8")
+    async with user_simulation(root=create_main(presets)) as user:
+        await user.open("/")
+        await user.should_see("Preset library error")
