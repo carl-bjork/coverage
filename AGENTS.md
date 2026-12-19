@@ -11,6 +11,12 @@ the CLI is being retired). Solo project (Carl). Python 3.13, uv.
 - **Writing code or docs?** Use the vocabulary in `GLOSSARY.md` (Project,
   Variant, Venue, Audience, Receiver, Model, Source, Line Array, Element,
   Splay, Aim, Run, Result, Metric). These terms are load-bearing.
+  Exception: the legacy engine (`engine.py`, `coverage_sim.py`,
+  `compare_speakers.py`) keeps its pre-glossary identifier names until it
+  retires (ticket 13) — renaming now would be a wide refactor outside
+  ticket 01's mechanical-reformat scope, and config keys are pinned by
+  existing config files. All NEW code from ticket 02 onward must use
+  GLOSSARY.md vocabulary (Source/Venue/Audience/Model etc.).
 
 ## Development standards (agreed 2026-12-18)
 
@@ -37,5 +43,9 @@ behind it.
   only for wide/risky refactors (e.g. the ticket-01 engine refactor).
 - **Logging:** stdlib `logging` in app/engine code; `print()` only in
   throwaway scripts; library code raises exceptions, never `sys.exit()`.
+  Transition exception: `engine.py` keeps its console output behind quiet
+  flags (`run()`/`run_bands(quiet=True)` for app code) to preserve
+  byte-identical CLI behavior; this lifts when the app layer owns output
+  (ticket 02 onward) and the CLI retires (ticket 13).
 - **Dependencies:** uv + `pyproject.toml` as single source of truth;
   `requires-python = ">=3.13,<3.14"`; `uv.lock` committed.
