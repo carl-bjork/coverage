@@ -394,6 +394,61 @@ async def test_delete_source_per_row(page: tuple[ProjectPage, User]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# zero-Variant regression (review finding: build() crashed on variants[0])
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_form_refuses_removing_the_last_variant(page: tuple[ProjectPage, User]) -> None:
+    """The zero-Variant state must not arise through the UI (schema needs min 1)."""
+    project_page, user = page
+    await open_new_project(user)
+    project = project_page.project
+    assert project is not None
+    assert len(project.variants) == 1
+
+    user.find("Remove Variant").click()
+    assert any("at least one Variant" in message for message in user.notify.messages)
+    assert len(project.variants) == 1
+    await user.should_see("Floor-plan editor")  # page and editor still render
+
+    # with two Variants, removal works down to one
+    user.find("Add Variant").click()
+    await user.should_see("Variant 2")
+    user.find("Remove Variant").click()
+    assert len(project.variants) == 1
+    await user.should_see("Floor-plan editor")
+
+
+@pytest.mark.anyio
+async def test_editor_renders_empty_state_for_project_without_variants(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """build() must not crash on project.variants[0] (IndexError, swallowed by NiceGUI).
+
+    The form now refuses to create this state, but a hand-edited file or direct
+    mutation can still reach it; the editor must degrade to a clear empty state
+    and recover when a Variant is added again.
+    """
+    project_page, user = page
+    await open_new_project(user)
+    project = project_page.project
+    assert project is not None
+    client = user.client
+    assert client is not None
+    with client:  # event-handler context, like a UI action would run in
+        project.variants.clear()
+        project_page._render_editor()  # no UI path reaches this state anymore
+    await user.should_see("No Variant to edit")
+    await user.should_see("Floor-plan editor")
+
+    # recovery: adding a Variant through the form brings the editor back
+    user.find("Add Variant").click()
+    await user.should_see("Variant 1")
+    find_one(user, "fp-canvas")
+
+
+# ---------------------------------------------------------------------------
 # outdoor mode (non-destructive per ticket 02)
 # ---------------------------------------------------------------------------
 

@@ -179,16 +179,42 @@ class FloorPlanEditor:
             self._mode = Mode.SELECT
             self._draw_points = []
         if not any(v is self._variant for v in project.variants):
-            self._variant = project.variants[0]
-        variant = self._variant
-        assert variant is not None  # set above
-        if self._selected is not None and not any(s is self._selected for s in variant.sources):
-            self._selected = None
+            self._variant = project.variants[0] if project.variants else None
         self._drag = None
-        self._canvas = None
+        self._reset_widgets()
         self._root = ui.card().classes("w-full")
         with self._root:
+            if self._variant is None:
+                # Zero-Variant Project: the form refuses to create this state
+                # (min 1 Variant), but a hand-edited file or direct mutation can
+                # reach it. Render a clear empty state instead of crashing on
+                # project.variants[0] (NiceGUI would swallow the IndexError and
+                # the editor card would silently disappear).
+                self._selected = None
+                self._build_empty_state()
+                return
+            variant = self._variant
+            if self._selected is not None and not any(s is self._selected for s in variant.sources):
+                self._selected = None
             self._build_content()
+
+    def _reset_widgets(self) -> None:
+        """Drop references to widgets of a previous build (deleted with the old root)."""
+        self._canvas = None
+        self._canvas_box = None
+        self._rows_box = None
+        self._rows = []
+        self._mode_buttons = {}
+        self._close_button = None
+        self._hint = None
+
+    def _build_empty_state(self) -> None:
+        """Empty state for a Project without Variants (nothing to edit on the canvas)."""
+        ui.label("Floor-plan editor").classes("text-h6")
+        ui.label(
+            "No Variant to edit — this Project has no Variants. Add one in the form "
+            "below; the canvas edits the Sources of the selected Variant."
+        ).classes("text-caption")
 
     def _build_content(self) -> None:
         project = self._project
@@ -604,7 +630,12 @@ class FloorPlanEditor:
 
     def refresh_from_project(self) -> None:
         """Light refresh after form-based edits (the page calls this on form changes)."""
-        if self._root is None or self._project is None or self._drag is not None:
+        if (
+            self._root is None
+            or self._project is None
+            or self._variant is None
+            or self._drag is not None
+        ):
             return  # never rebuild mid-drag; the drag's own commit refreshes
         self._build_rows()
         self._refresh_canvas(recompute=True)

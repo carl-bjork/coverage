@@ -343,6 +343,12 @@ class ProjectPage:
 
     def _remove_variant(self, index: int) -> None:
         assert self._project is not None
+        if len(self._project.variants) <= 1:
+            # the Project schema requires at least one Variant (project.py
+            # validation on load and save), so the UI must not create the
+            # zero-Variant state
+            ui.notify("A Project needs at least one Variant", type="warning")
+            return
         del self._project.variants[index]
         self._render_editor()
 
