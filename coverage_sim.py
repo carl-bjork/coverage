@@ -101,6 +101,19 @@ SPEAKER_PRESETS = {
         "lf_f10_hz": 55.0,  # JBL PRX415M: 55 Hz -10 dB
         "pattern_full_hz": 1000.0, "pattern_omni_hz": 125.0,
     },
+    "AC566": {
+        # JBL AC566 datasheet states continuous/peak explicitly:
+        # 122 dB continuous / 128 dB peak (250 W continuous / 1000 W peak,
+        # 500 W program). Sensitivity 98 dB @ 1 W / 1 m; 60x60 degree horn.
+        "sensitivity_db": 98.0, "power_w": 250.0, "peak_power_w": 1000.0,
+        "max_spl_continuous_db": 122.0, "max_spl_peak_db": 128.0,
+        "datasheet_max_spl_db": 128.0,
+        "pattern_h_deg": 60.0, "pattern_v_deg": 60.0,
+        "lf_f10_hz": 60.0,  # JBL AC566: 60 Hz -10 dB (75 Hz -3 dB)
+        # Pattern frequencies not published; same values as PRX415 (JBL 15"
+        # two-way) — treat as approximate.
+        "pattern_full_hz": 1000.0, "pattern_omni_hz": 125.0,
+    },
     "VEXO115": {
         # Quoted max 127 dB matches the implied CONTINUOUS figure
         # (100 + 10log10(500 W)); peak implied from 2000 W. Source

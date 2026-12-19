@@ -24,7 +24,7 @@ import numpy as np
 import coverage_sim as cs
 
 COMPARE = {
-    "models": ["C5215-W MKIII", "COMPACT C 45", "C5212-W MKIII", "VEXO115", "PRX415", "COMPACT A 15"],
+    "models": ["C5215-W MKIII", "COMPACT C 45", "C5212-W MKIII", "VEXO115", "PRX415", "AC566", "COMPACT A 15"],
     "layouts": {
         "2per_side": "config_example.json",
     },
