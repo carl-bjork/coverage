@@ -81,6 +81,8 @@ async def test_create_save_reopen_round_trip(user: User, tmp_path: Path) -> None
     user.find("New Project").click()
     await user.should_see("Venue")
     set_value(user.find("Project name"), "My Hall")
+    set_value(user.find("Height (m"), 7.5)  # Venue height (indoor)
+    set_value(user.find("Drive power"), 250.0)  # per-Variant drive power
     await user.should_see("My Hall")
 
     # Save (no path yet) -> Save As dialog -> choose tmp_path/hall.json
@@ -93,9 +95,11 @@ async def test_create_save_reopen_round_trip(user: User, tmp_path: Path) -> None
     path = tmp_path / "hall.json"
     assert path.exists(), "project file was not written"
 
-    # The saved file is a valid Project with the edited name
+    # The saved file is a valid Project with the edited values
     saved = load_project(path)
     assert saved.name == "My Hall"
+    assert saved.venue.height_m == 7.5
+    assert saved.variants[0].settings.power_w == 250.0
 
     # Reopen through the Open dialog and check the name survived the round trip
     user.find("New Project").click()
@@ -142,7 +146,6 @@ async def test_open_warns_about_missing_model_reference(user: User, tmp_path: Pa
             "model": "GhostBox",
             "position": {"x": 0, "y": 0, "z": 6},
             "aim": {"yaw_deg": 0, "pitch_deg": 10},
-            "power_w": 300,
         }
     ]
     path = tmp_path / "ghost.json"
@@ -158,6 +161,38 @@ async def test_open_warns_about_missing_model_reference(user: User, tmp_path: Pa
     # the Project opens, but the dangling Model reference is surfaced
     await user.should_see("Untitled Project")
     assert any("GhostBox" in message for message in user.notify.messages)
+
+
+@pytest.mark.anyio
+async def test_save_refuses_dangling_model_reference(user: User, tmp_path: Path) -> None:
+    """Open warns about a dangling Model reference; save refuses to write it."""
+    data = project_to_dict(new_project())
+    data["variants"][0]["sources"] = [
+        {
+            "name": "Main",
+            "type": "point",
+            "model": "GhostBox",
+            "position": {"x": 0, "y": 0, "z": 6},
+            "aim": {"yaw_deg": 0, "pitch_deg": 10},
+        }
+    ]
+    path = tmp_path / "ghost.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    original = path.read_text(encoding="utf-8")
+
+    await user.open("/")
+    user.find("Open Project…").click()
+    await user.should_see("Open Project")
+    set_value(user.find(marker="file-dialog-path"), str(tmp_path))
+    user.find(marker="file-dialog-go").click()
+    user.find(marker="file-dialog-entry", content="ghost.json").click()
+    await user.should_see("Untitled Project")
+    assert any("GhostBox" in message for message in user.notify.messages)
+
+    # Save goes straight to the opened file — and must refuse
+    user.find(marker="toolbar-save").click()
+    assert any("unknown Model" in message for message in user.notify.messages)
+    assert path.read_text(encoding="utf-8") == original  # file untouched
 
 
 @pytest.mark.anyio
@@ -178,6 +213,7 @@ async def test_outdoor_venue_toggle_and_save(user: User, tmp_path: Path) -> None
     saved = load_project(tmp_path / "outdoor.json")
     assert saved.venue.outdoor is True
     assert saved.venue.polygon == []
+    assert saved.venue.height_m is None
 
 
 @pytest.mark.anyio
@@ -200,6 +236,7 @@ async def test_add_receiver_and_source_then_save(user: User, tmp_path: Path) -> 
     assert [r.name for r in saved.receivers] == ["Receiver 1"]
     assert [s.name for s in saved.variants[0].sources] == ["Source 1"]
     assert saved.variants[0].sources[0].model == "TestBox"  # first library Model preselected
+    assert saved.variants[0].settings.power_w == 100.0  # per-Variant drive power default
 
 
 @pytest.mark.anyio

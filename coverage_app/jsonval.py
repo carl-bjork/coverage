@@ -5,7 +5,8 @@ with these helpers. Every failure raises FormatError with a message naming
 the file and the exact key path, so the app can show it directly to the user.
 
 Numbers are returned unchanged (ints stay ints) so that loading and re-saving
-a file is byte-exact.
+a file preserves every value exactly. Formatting normalizes to indent 2 on
+save, so the guarantee is value-exact round-trip, not byte-exact.
 """
 
 from __future__ import annotations

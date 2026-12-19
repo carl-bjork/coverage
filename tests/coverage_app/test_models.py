@@ -218,7 +218,6 @@ def test_source_references_model_by_name(tmp_path: Path) -> None:
             "model": "TestBox",
             "position": {"x": 0, "y": 0, "z": 6},
             "aim": {"yaw_deg": 0, "pitch_deg": 10},
-            "power_w": 300,
         }
     ]
     from coverage_app.project import project_from_dict

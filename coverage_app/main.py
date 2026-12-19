@@ -126,16 +126,20 @@ class ProjectPage:
             ui.number("Ear height (m)", value=venue.ear_height_m, min=0.0, step=0.1).bind_value(
                 venue, "ear_height_m"
             )
+            ui.number("Height (m, indoor)", value=venue.height_m, min=0.0, step=0.5).props(
+                "clearable"
+            ).bind_value(venue, "height_m")
             if venue.outdoor:
-                ui.label("Outdoor venue: no polygon.").classes("text-caption")
+                ui.label("Outdoor venue: no polygon, no height.").classes("text-caption")
             else:
                 self._render_polygon(venue, "polygon", "Venue polygon (plan view, m)")
 
     def _on_outdoor_toggle(self, venue: Venue) -> None:
-        # An outdoor Venue has no polygon (schema rule); switching to outdoor
-        # drops the polygon points so the Project stays valid.
+        # An outdoor Venue has no polygon and no height (schema rule); switching
+        # to outdoor drops them so the Project stays valid.
         if venue.outdoor:
             venue.polygon.clear()
+            venue.height_m = None
         self._render_editor()
 
     def _render_audience(self, audience: Audience) -> None:
@@ -233,9 +237,6 @@ class ProjectPage:
             ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0).bind_value(
                 source.aim, "pitch_deg"
             )
-            ui.number("Power (W)", value=source.power_w, min=0.0, step=10.0).bind_value(
-                source, "power_w"
-            )
             ui.button("Remove", on_click=lambda _, v=variant, i=index: self._remove_source(v, i))
 
     def _add_source(self, variant: Variant) -> None:
@@ -247,7 +248,6 @@ class ProjectPage:
                 model=model,
                 position=Position(0.0, 0.0, 6.0),
                 aim=Aim(yaw_deg=0.0, pitch_deg=0.0),
-                power_w=100.0,
             )
         )
         self._render_editor()
@@ -276,6 +276,9 @@ class ProjectPage:
             ui.number("Target SPL (dB)", value=settings.target_spl_db, step=1.0).bind_value(
                 settings, "target_spl_db"
             )
+            ui.number(
+                "Drive power per Source (W)", value=settings.power_w, min=0.0, step=10.0
+            ).bind_value(settings, "power_w")
             ui.select(WEIGHTING_OPTIONS, label="Weighting", value=settings.weighting).bind_value(
                 settings, "weighting"
             )
@@ -374,7 +377,7 @@ class ProjectPage:
     def _do_save(self, path: Path) -> None:
         assert self._project is not None
         try:
-            save_project(self._project, path)
+            save_project(self._project, path, model_names=self._library.names)
         except FormatError as e:
             ui.notify(str(e), type="negative")
             return
