@@ -3,8 +3,8 @@
 Geometric editing of a Variant on an SVG canvas (ui.interactive_image) with
 numeric rows below it, in two-way live sync: direct manipulation for rough
 planning (drag Sources to move, drag aim tips to rotate, click vertices to
-draw polygons), numeric rows for precision (x/y at 0.01 m steps, yaw at 1°
-steps). No simulation yet (ticket 04).
+draw polygons), numeric rows for precision (x/y at 0.01 m steps, yaw and
+pitch at 1° steps). No simulation yet (ticket 04).
 
 The editor writes directly into the Project dataclasses, so the form-based
 editing on the same page and the Project file I/O keep working unchanged.
@@ -27,6 +27,10 @@ against the real Project schema):
 - Select mode: mousedown on a marker selects and starts a drag; dragging the
   body moves the Source, dragging the aim tip rotates its Aim (yaw); numbers
   in the rows follow live during the drag; mouseup commits the edit.
+- Auto-aim (ticket 09): each Source row carries an Auto-aim button — an
+  explicit, user-invoked action that solves the Source's Aim pitch through
+  the Run adapter (the page's on_auto_aim callback) and writes it into the
+  Source. Runs never re-solve; the solve happens only on this button.
 - Draw modes: each canvas click appends a vertex; Close polygon (>= 3 points)
   replaces the Venue respectively Audience polygon. The canvas transform is
   frozen while drawing so the ground plane does not shift under the cursor.
@@ -131,6 +135,7 @@ class _SourceRow:
     x_input: ui.number
     y_input: ui.number
     yaw_input: ui.number
+    pitch_input: ui.number
 
 
 @dataclass
@@ -151,9 +156,15 @@ class _Drag:
 class FloorPlanEditor:
     """The hybrid canvas + numeric-rows editor for one Project."""
 
-    def __init__(self, library: PresetLibrary, on_commit: Callable[[], Any]) -> None:
+    def __init__(
+        self,
+        library: PresetLibrary,
+        on_commit: Callable[[], Any],
+        on_auto_aim: Callable[[Source], Any],
+    ) -> None:
         self._library = library
         self._on_commit = on_commit
+        self._on_auto_aim = on_auto_aim
         self._project: Project | None = None
         self._variant: Variant | None = None
         self._mode: Mode = Mode.SELECT
@@ -363,10 +374,26 @@ class FloorPlanEditor:
                         .style("width:90px")
                         .mark(f"fp-yaw-{index}")
                     )
+                    pitch_input = (
+                        ui.number(
+                            "pitch°",
+                            value=source.aim.pitch_deg,
+                            step=1.0,
+                            on_change=lambda e, s=source: self._on_row_change(s, "pitch", e.value),
+                        )
+                        .props("dense")
+                        .style("width:90px")
+                        .mark(f"fp-pitch-{index}")
+                    )
+                    ui.button("Auto-aim", on_click=lambda _, s=source: self._auto_aim(s)).props(
+                        "dense"
+                    ).mark(f"fp-auto-aim-{index}")
                     ui.button("✕", on_click=lambda _, s=source: self._delete_source(s)).props(
                         "dense flat round color=negative"
                     ).mark(f"fp-delete-{index}")
-                    self._rows.append(_SourceRow(source, name_button, x_input, y_input, yaw_input))
+                    self._rows.append(
+                        _SourceRow(source, name_button, x_input, y_input, yaw_input, pitch_input)
+                    )
         self._sync_row_styles()
 
     # -- canvas ------------------------------------------------------------------
@@ -610,9 +637,19 @@ class FloorPlanEditor:
             source.position.x = float(value)
         elif field == "y":
             source.position.y = float(value)
-        else:
+        elif field == "yaw":
             source.aim.yaw_deg = float(value)
+        else:  # pitch
+            source.aim.pitch_deg = float(value)
         self._selected = source
+        return self._commit()
+
+    def _auto_aim(self, source: Source) -> Any:
+        """Auto-aim button (ticket 09): the page solves the Source's Aim pitch
+        through the Run adapter (on_auto_aim) and writes it into the Source;
+        then commit — canvas/rows refresh, forms refresh, automatic re-Run.
+        Runs never re-solve; this explicit action is the only solve trigger."""
+        self._on_auto_aim(source)
         return self._commit()
 
     @staticmethod
@@ -646,6 +683,7 @@ class FloorPlanEditor:
                 row.x_input.value = row.source.position.x
                 row.y_input.value = row.source.position.y
                 row.yaw_input.value = row.source.aim.yaw_deg
+                row.pitch_input.value = row.source.aim.pitch_deg
         finally:
             self._updating = False
 

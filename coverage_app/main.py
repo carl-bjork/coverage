@@ -70,7 +70,7 @@ from .project import (
     unresolved_model_names,
 )
 from .records import RunRecord, list_run_records, write_run_record
-from .run import Result, RunError, run_variant
+from .run import Result, RunError, auto_aim_source, run_variant
 
 log = logging.getLogger(__name__)
 
@@ -180,7 +180,11 @@ class ProjectPage:
             log.warning("Preset library failed to load: %s", e)
             self._library = PresetLibrary({})
             self._preset_error = str(e)
-        self.floorplan = FloorPlanEditor(self._library, on_commit=self._on_editor_commit)
+        self.floorplan = FloorPlanEditor(
+            self._library,
+            on_commit=self._on_editor_commit,
+            on_auto_aim=self._on_editor_auto_aim,
+        )
         # Run-card Receiver table name labels by Receiver index, so a rename
         # (not a Run input) can follow into the table without a re-simulation
         self._receiver_name_labels: dict[int, ui.label] = {}
@@ -527,7 +531,9 @@ class ProjectPage:
                 ui.number("Yaw (deg)", value=source.aim.yaw_deg, step=1.0), source.aim, "yaw_deg"
             )
             self._bind_run(
-                ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0),
+                ui.number("Pitch (deg)", value=source.aim.pitch_deg, step=1.0).mark(
+                    f"form-source-pitch-{index}"
+                ),
                 source.aim,
                 "pitch_deg",
             )
@@ -665,6 +671,31 @@ class ProjectPage:
         which runs it exactly like the Simulate button's async handler."""
         self._refresh_forms()
         return self._auto_resim()
+
+    def _on_editor_auto_aim(self, source: Source) -> None:
+        """Editor Auto-aim button (ticket 09): the explicit, user-invoked solve.
+
+        Composes engine.auto_aim_sweep through the Run adapter (same inputs a
+        Run builds) and writes the solved pitch into the Source's Aim. Runs
+        never re-solve — this action is the only writer of solved Aim, so
+        manual aim edits are never overwritten (spec ticket 12). The editor
+        commits afterwards (forms refresh + automatic re-Run), so the new Aim
+        shows in the form/rows and the fresh Result reflects it.
+        """
+        project = self._project
+        variant = self._canvas_variant
+        if project is None or variant is None:
+            return
+        try:
+            auto_aim_source(project, variant, self._library, source)
+        except RunError as e:
+            ui.notify(f"Auto-aim failed: {e}", type="negative")
+            return
+        ui.notify(
+            f"Auto-aim solved {source.name!r}: pitch {source.aim.pitch_deg:g}° "
+            f"(yaw {source.aim.yaw_deg:g}° unchanged)",
+            type="positive",
+        )
 
     def _auto_resim(self) -> Coroutine[Any, Any, None] | None:
         """The automatic re-Run as a coroutine, returned to the event dispatch.

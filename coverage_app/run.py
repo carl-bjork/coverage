@@ -11,8 +11,9 @@ not modified.
 
 Scope (ticket 04): broadband Runs only. A Variant with frequency_bands_hz set
 is refused with a clear error (band sweeps are ticket 10). Runs never re-solve
-auto-aim: the Aim stored on each Source is used as-is (spec ticket 12;
-the explicit auto-aim action is ticket 09).
+auto-aim: the Aim stored on each Source is used as-is (spec ticket 12). The
+explicit auto-aim action is auto_aim_source() below (ticket 09) — the only
+writer of solved Aim.
 
 Scope (ticket 05): the Result carries the full decision-metric catalog of
 spec ticket 08 — the 8 Audience metrics, per-Receiver SPL with optional
@@ -69,7 +70,7 @@ import engine
 
 from .jsonval import FormatError
 from .models import Model, PresetLibrary
-from .project import Point, Project, Variant
+from .project import Point, Project, Source, Variant, Venue
 
 OUTDOOR_PAD_M = 5.0
 """World-margin added on every side of an outdoor Venue's Run window (m).
@@ -330,6 +331,21 @@ def _validate_run_inputs(project: Project, variant: Variant) -> None:
                 )
 
 
+def _check_sources_in_window(
+    variant: Variant, venue: Venue, x0: float, y0: float, x1: float, y1: float
+) -> None:
+    """Indoor: Sources must lie inside the Venue bounding box (engine room-rect
+    semantics); outdoor Venues have no window constraint. Raises RunError."""
+    if venue.outdoor:
+        return
+    for source in variant.sources:
+        if not (x0 <= source.position.x <= x1 and y0 <= source.position.y <= y1):
+            raise RunError(
+                f"Source {source.name!r} at ({source.position.x}, {source.position.y}) "
+                f"is outside the Venue window ({x0:g}..{x1:g} x {y0:g}..{y1:g} m)"
+            )
+
+
 def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> Result:
     """Execute one broadband Run of a Variant, in process, writing nothing to disk.
 
@@ -364,13 +380,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
     ys = ys + y0
 
     # indoor: Sources must lie inside the Venue bounding box (engine room-rect semantics)
-    if not venue.outdoor:
-        for source in variant.sources:
-            if not (x0 <= source.position.x <= x1 and y0 <= source.position.y <= y1):
-                raise RunError(
-                    f"Source {source.name!r} at ({source.position.x}, {source.position.y}) "
-                    f"is outside the Venue window ({x0:g}..{x1:g} x {y0:g}..{y1:g} m)"
-                )
+    _check_sources_in_window(variant, venue, x0, y0, x1, y1)
 
     try:
         summation = engine.resolve_summation({"summation": settings.summation}, None)
@@ -498,3 +508,103 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         drive_power_w=drive_power_w,
         target_spl_db=target,
     )
+
+
+def auto_aim_source(
+    project: Project, variant: Variant, library: PresetLibrary, source: Source
+) -> None:
+    """Explicit auto-aim action (ticket 09): solve one point Source's Aim pitch.
+
+    Composes engine.auto_aim_sweep from the same inputs run_variant() builds
+    (Run window/grid, Audience mask, resolved Models, Variant settings) —
+    engine.py is not modified. The engine sweep solves PITCH only (greedy
+    per-speaker sweep maximizing Audience coverage >= target; yaw stays as
+    stored) and mutates the pitch_deg of the speaker dicts it is given, so
+    they are copies here: only the target Source's solved pitch is written
+    back into the Project. Every other Source keeps its stored Aim, and Runs
+    never re-solve — manual aim edits are never overwritten (spec ticket 12).
+
+    Judgment calls (flagged for review):
+    - Coverage objective: the sweep maximizes coverage of the TOTAL map, so
+      all of the Variant's Sources are passed with the target FIRST — the
+      engine solves speakers in list order, so the target is solved against
+      the other Sources at their stored Aim. The remaining speakers are
+      swept too (on copies) but their solved pitches are discarded.
+    - Drive power during the sweep is the Variant's power_w, NOT the
+      calibration solve (calibrate_avg_db): calibration is a separate
+      concern and a Run re-solves power at the final Aim anyway.
+    - The sweep range comes from the Variant's stored auto_aim settings
+      (pitch_min_deg/pitch_max_deg/pitch_step_deg) — the settings form
+      already edits them (wired up here; ticket 04 had deferred this).
+    - Broadband only: a Variant with frequency_bands_hz set is refused like
+      a Run (band sweeps are ticket 10). Line Array auto-aim is deferred to
+      the pinned 07/08 effort.
+    """
+    _validate_run_inputs(project, variant)
+    if source.type != "point":
+        raise RunError(
+            f"Source {source.name!r} is a {source.type!r} — Line Array auto-aim "
+            "is deferred to the line-array effort (tickets 07/08)"
+        )
+    if not any(s is source for s in variant.sources):
+        raise RunError(f"Source {source.name!r} is not part of Variant {variant.name!r}")
+    settings = variant.settings
+    venue = project.venue
+
+    # engine speaker dicts, target FIRST (see docstring); copies — the engine
+    # mutates pitch_deg in place and only the target's solved pitch is read back
+    ordered = [source] + [s for s in variant.sources if s is not source]
+    speakers: list[dict[str, Any]] = []
+    presets: list[dict[str, Any]] = []
+    for item in ordered:
+        try:
+            model = library.require(item.model)
+        except FormatError as e:
+            raise RunError(str(e)) from e
+        speakers.append(
+            {
+                "name": item.name,
+                "position": [item.position.x, item.position.y, item.position.z],
+                "yaw_deg": item.aim.yaw_deg,
+                "pitch_deg": item.aim.pitch_deg,
+            }
+        )
+        presets.append(model_to_engine_preset(model))
+
+    x0, y0, x1, y1 = _run_window(project, variant)
+    xs, ys = engine.build_grid({"length": x1 - x0, "width": y1 - y0}, settings.grid_step_m)
+    xs = xs + x0  # shift the origin-framed engine grid into world coordinates
+    ys = ys + y0
+    _check_sources_in_window(variant, venue, x0, y0, x1, y1)
+
+    try:
+        summation = engine.resolve_summation({"summation": settings.summation}, None)
+    except engine.ConfigError as e:
+        raise RunError(str(e)) from e
+
+    mask = audience_polygon_mask(xs, ys, project.audience.polygon)
+    if not mask.any():
+        raise RunError("the Audience polygon covers no grid points")
+
+    engine.auto_aim_sweep(
+        speakers,
+        presets,
+        xs,
+        ys,
+        venue.ear_height_m,
+        settings.power_w,
+        None,  # broadband (freq_hz); band sweeps are refused above (ticket 10)
+        settings.weighting,
+        settings.target_spl_db,
+        {
+            "pitch_min_deg": settings.auto_aim.pitch_min_deg,
+            "pitch_max_deg": settings.auto_aim.pitch_max_deg,
+            "pitch_step_deg": settings.auto_aim.pitch_step_deg,
+        },
+        quiet=True,  # app code never prints (AGENTS.md logging standard)
+        mask=mask,
+        air_db_per_m=settings.air_absorption_db_per_m,
+        summation=summation,
+    )
+    # the engine solved the target first (list order); write back ONLY its pitch
+    source.aim.pitch_deg = float(speakers[0]["pitch_deg"])
