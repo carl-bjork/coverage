@@ -13,6 +13,7 @@ implementing them.
 
 import math
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,7 +21,14 @@ import numpy as np
 import pytest
 
 import engine
-from coverage_app.models import PresetLibrary, load_model, load_preset_library
+from coverage_app.models import (
+    Model,
+    PresetLibrary,
+    load_model,
+    load_preset_library,
+    save_model,
+    update_model,
+)
 from coverage_app.project import (
     Point,
     Position,
@@ -677,3 +685,51 @@ def test_weighting_is_passed_through_to_the_engine(
     run_variant(project, project.variants[0], library)
     assert seen  # the engine was actually asked (grid, rated power, stats)
     assert all(w == weighting for w in seen)
+
+
+# ---------------------------------------------------------------------------
+# Model edit propagation (ticket 11)
+# ---------------------------------------------------------------------------
+
+
+def _test_model(name: str = "TestBox", sensitivity_db: float = 98.0) -> Model:
+    return Model(
+        name=name,
+        sensitivity_db=sensitivity_db,
+        power_w=300.0,
+        peak_power_w=1200.0,
+        max_spl_continuous_db=122.0,
+        max_spl_peak_db=128.0,
+        datasheet_max_spl_db=128.0,
+        pattern_h_deg=90.0,
+        pattern_v_deg=50.0,
+        lf_f10_hz=55.0,
+        pattern_full_hz=1000.0,
+        pattern_omni_hz=125.0,
+        band_max_spl_db=None,
+    )
+
+
+def test_model_edit_propagates_to_a_rerun(tmp_path: Path) -> None:
+    """Ticket 11 propagation proof at the Run level.
+
+    Sources reference Models by name and Runs resolve them from the library at
+    Run time, so editing the Model file and reloading the library makes the
+    next Run of the same Project reflect the new Model values.
+    """
+    presets = tmp_path / "presets"
+    presets.mkdir()
+    save_model(_test_model(), presets / "TestBox.json")
+    project = _project_with_sources(_source("Main", "TestBox", 10.0, 7.5))
+    variant = project.variants[0]
+
+    before = run_variant(project, variant, load_preset_library(presets))
+
+    # the edit the preset editor performs on save (models.update_model)
+    update_model(presets, replace(_test_model(), sensitivity_db=104.0), original_name="TestBox")
+
+    after = run_variant(project, variant, load_preset_library(presets))
+    # +6 dB sensitivity shifts every SPL value by exactly +6 dB
+    assert after.metrics["min_db"] == pytest.approx(before.metrics["min_db"] + 6.0)
+    assert after.metrics["max_db"] == pytest.approx(before.metrics["max_db"] + 6.0)
+    assert after.metrics["avg_db"] == pytest.approx(before.metrics["avg_db"] + 6.0)

@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "name": "COMPACT C 45",
+  "sensitivity_db": 98.0,
+  "power_w": 700.0,
+  "peak_power_w": 2800.0,
+  "max_spl_continuous_db": 126.5,
+  "max_spl_peak_db": 132.5,
+  "datasheet_max_spl_db": 138.0,
+  "pattern_h_deg": 100.0,
+  "pattern_v_deg": 50.0,
+  "lf_f10_hz": 48.0,
+  "pattern_full_hz": 1000.0,
+  "pattern_omni_hz": 125.0,
+  "band_max_spl_db": null
+}

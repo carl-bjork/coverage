@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "name": "C3110",
+  "sensitivity_db": 96.0,
+  "power_w": 300.0,
+  "peak_power_w": 1200.0,
+  "max_spl_continuous_db": 120.8,
+  "max_spl_peak_db": 126.8,
+  "datasheet_max_spl_db": 128.0,
+  "pattern_h_deg": 90.0,
+  "pattern_v_deg": 70.0,
+  "lf_f10_hz": 67.0,
+  "pattern_full_hz": 1000.0,
+  "pattern_omni_hz": 180.0,
+  "band_max_spl_db": null
+}

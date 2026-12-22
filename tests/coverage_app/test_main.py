@@ -20,7 +20,13 @@ from nicegui.testing.user import User
 from nicegui.testing.user_simulation import user_simulation
 
 from coverage_app.jsonval import FormatError
-from coverage_app.main import create_main, format_frequency_bands, parse_frequency_bands
+from coverage_app.main import (
+    create_main,
+    format_band_max_spl,
+    format_frequency_bands,
+    parse_band_max_spl,
+    parse_frequency_bands,
+)
 from coverage_app.project import load_project, new_project, project_to_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -330,3 +336,36 @@ def test_format_frequency_bands_round_trip() -> None:
     assert format_frequency_bands(None) == ""
     assert format_frequency_bands([63.0, 125.0]) == "63, 125"
     assert parse_frequency_bands(format_frequency_bands([63.0, 125.0])) == [63.0, 125.0]
+
+
+# ---------------------------------------------------------------------------
+# Per-band max SPL text parsing (Model dialog helpers in coverage_app.main)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("", None),
+        ("   ", None),
+        ("63:120", {"63": 120.0}),
+        ("63:120, 125:125", {"63": 120.0, "125": 125.0}),
+        ("63:120 125:125", {"63": 120.0, "125": 125.0}),
+        ("63:120.5", {"63": 120.5}),
+    ],
+)
+def test_parse_band_max_spl(text: str, expected: dict[str, float] | None) -> None:
+    assert parse_band_max_spl(text) == expected
+
+
+def test_parse_band_max_spl_rejects_garbage() -> None:
+    with pytest.raises(FormatError, match="invalid per-band max SPL"):
+        parse_band_max_spl("63")  # no colon
+    with pytest.raises(FormatError, match="not a number"):
+        parse_band_max_spl("63:loud")
+
+
+def test_format_band_max_spl_round_trip() -> None:
+    assert format_band_max_spl(None) == ""
+    bands = {"63": 120.0, "125": 125.0}
+    assert parse_band_max_spl(format_band_max_spl(bands)) == bands

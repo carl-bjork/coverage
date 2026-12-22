@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "name": "C3115",
+  "sensitivity_db": 97.0,
+  "power_w": 350.0,
+  "peak_power_w": null,
+  "max_spl_continuous_db": 122.4,
+  "max_spl_peak_db": null,
+  "datasheet_max_spl_db": 129.0,
+  "pattern_h_deg": 90.0,
+  "pattern_v_deg": 70.0,
+  "lf_f10_hz": 75.0,
+  "pattern_full_hz": 1000.0,
+  "pattern_omni_hz": 160.0,
+  "band_max_spl_db": null
+}

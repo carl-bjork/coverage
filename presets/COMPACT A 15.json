@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "name": "COMPACT A 15",
+  "sensitivity_db": 98.0,
+  "power_w": 450.0,
+  "peak_power_w": 1800.0,
+  "max_spl_continuous_db": 124.5,
+  "max_spl_peak_db": 130.6,
+  "datasheet_max_spl_db": 130.0,
+  "pattern_h_deg": 100.0,
+  "pattern_v_deg": 60.0,
+  "lf_f10_hz": 50.0,
+  "pattern_full_hz": 1000.0,
+  "pattern_omni_hz": 125.0,
+  "band_max_spl_db": null
+}

@@ -224,6 +224,15 @@ class FloorPlanEditor:
                 self._selected = None
             self._build_content()
 
+    def set_library(self, library: PresetLibrary) -> None:
+        """Follow a reloaded preset library (ticket 11: preset edits reload from disk).
+
+        The editor only reads the library for the default Model of newly placed
+        Sources, so no re-render is needed — the next placement uses the new
+        library's first Model.
+        """
+        self._library = library
+
     def set_variant(self, variant: Variant | None) -> None:
         """Follow the page's Variant selection (the page owns the one selector)."""
         if variant is self._variant:

@@ -6,13 +6,16 @@ defined once as JSON files in the presets/ directory and referenced by name
 from Sources in Project files, so Project files stay small and presets are
 reused across Projects.
 
-This module is the loader + file schema only; the preset editing UI and the
-migration of all built-in presets are ticket 11.
+This module is the loader + file schema + the file operations the preset
+editing UI uses (ticket 11: create / duplicate / edit / delete). The editing
+UI itself lives in main.py (ProjectPage's Preset library card); the built-in
+engine presets are migrated into presets/ files pinned by parity tests.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -220,3 +223,120 @@ def load_preset_library(directory: Path) -> PresetLibrary:
         models[model.name] = model
         origins[model.name] = path
     return PresetLibrary(models)
+
+
+# ---------------------------------------------------------------------------
+# File operations for the preset editing UI (ticket 11)
+# ---------------------------------------------------------------------------
+#
+# Model names are unique across the library (load_preset_library refuses
+# duplicates), and a Model file is named after its Model ("<name>.json" — the
+# seeded presets/ files set the precedent). The operations below re-scan the
+# directory on every call, so they always work on the current disk state and
+# never trust a possibly stale in-memory library.
+
+
+def unique_model_name(base: str, taken: Collection[str]) -> str:
+    """A Model name not in ``taken``: ``base`` itself, else ``base copy``, ``base copy 2``…"""
+    if base not in taken:
+        return base
+    n = 1
+    while True:
+        candidate = f"{base} copy" if n == 1 else f"{base} copy {n}"
+        if candidate not in taken:
+            return candidate
+        n += 1
+
+
+def _check_filename_safe(name: str, source: str) -> None:
+    """Refuse Model names that cannot be a file name (path separators, dot names)."""
+    if name in (".", "..") or "/" in name or "\\" in name:
+        fail(source, "name", f"cannot be used as a Model file name: {name!r}")
+
+
+def _find_model_file(directory: Path, name: str) -> Path:
+    """The *.json file in ``directory`` whose Model is named ``name``.
+
+    Scans by Model name (not file name), so files whose file name differs
+    from the Model name are found too. Raises FormatError when absent.
+    """
+    matches = [path for path in sorted(directory.glob("*.json")) if load_model(path).name == name]
+    if not matches:
+        raise FormatError(f"{directory}: no Model file defines a Model named {name!r}")
+    if len(matches) > 1:
+        raise FormatError(
+            f"{directory}: multiple Model files define {name!r}: "
+            f"{', '.join(str(p) for p in matches)}"
+        )
+    return matches[0]
+
+
+def create_model(directory: Path, model: Model) -> Path:
+    """Write a new Model file ("<name>.json"); refuses duplicate Model names.
+
+    Unique-name enforcement lives here (not only in the UI): a Model name is
+    the reference key Sources use, so two Models may never share one.
+    """
+    _check_filename_safe(model.name, source=f"{directory} (new Model file)")
+    library = load_preset_library(directory)
+    if model.name in library:
+        raise FormatError(f"a Model named {model.name!r} already exists in {directory}")
+    path = directory / f"{model.name}.json"
+    if path.exists():
+        raise FormatError(f"{path}: file exists but does not define a Model named {model.name!r}")
+    save_model(model, path)  # validates with the load rules before writing
+    return path
+
+
+def update_model(directory: Path, model: Model, *, original_name: str) -> Path:
+    """Overwrite the Model file for ``original_name`` with ``model``.
+
+    A changed Model name renames the file ("<new name>.json"); the old file is
+    removed only after the new one is written. Renaming onto an existing Model
+    name is refused (unique names). A plain edit keeps the existing file name,
+    even when it differs from the Model name.
+    """
+    path = _find_model_file(directory, original_name)
+    if model.name == original_name:
+        save_model(model, path)
+        return path
+    _check_filename_safe(model.name, source=str(path))
+    library = load_preset_library(directory)
+    if model.name in library:
+        raise FormatError(
+            f"cannot rename Model {original_name!r} to {model.name!r}: "
+            f"a Model named {model.name!r} already exists in {directory}"
+        )
+    new_path = directory / f"{model.name}.json"
+    if new_path.exists():
+        raise FormatError(
+            f"{new_path}: file exists but does not define a Model named {model.name!r}"
+        )
+    save_model(model, new_path)
+    try:
+        path.unlink()
+    except OSError as e:
+        raise FormatError(f"{path}: cannot remove the old Model file after rename: {e}") from e
+    return new_path
+
+
+def duplicate_model(directory: Path, name: str) -> Model:
+    """Copy a Model under a unique new name; returns the copy (written to disk)."""
+    model = load_model(_find_model_file(directory, name))
+    library = load_preset_library(directory)
+    copy = replace(model, name=unique_model_name(name, library.names))
+    create_model(directory, copy)
+    return copy
+
+
+def delete_model(directory: Path, name: str) -> None:
+    """Delete the Model file defining ``name``; FormatError when it does not exist.
+
+    Reference safety (a Model referenced by an open Project must not be
+    deleted) is the UI's job — this function only handles the file.
+    """
+    path = _find_model_file(directory, name)
+    try:
+        path.unlink()
+    except OSError as e:
+        raise FormatError(f"{path}: cannot delete file: {e}") from e

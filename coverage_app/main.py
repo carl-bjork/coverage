@@ -13,6 +13,12 @@ on_commit so the page rebuilds the form widgets after discrete canvas/row
 edits, and form value edits call floorplan.refresh_from_project(). Structural
 changes (add/remove rows, open/new) re-render both; saving validates the
 whole Project before writing.
+
+Preset library (ticket 11): the Model list with create/duplicate/edit/delete
+lives in the Preset library card above the floor-plan editor — app-level
+state, rendered even with no Project open. Every preset edit reloads the
+library from disk and re-runs the selected Variant, so Runs referencing an
+edited Model reflect the new values.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -31,7 +38,16 @@ from nicegui.events import ValueChangeEventArguments
 from .editor import FloorPlanEditor
 from .file_dialog import FileBrowserDialog
 from .jsonval import FormatError
-from .models import PresetLibrary, load_preset_library
+from .models import (
+    Model,
+    PresetLibrary,
+    create_model,
+    delete_model,
+    duplicate_model,
+    load_preset_library,
+    unique_model_name,
+    update_model,
+)
 from .project import (
     SUMMATIONS,
     WEIGHTINGS,
@@ -95,6 +111,39 @@ def format_frequency_bands(bands: list[float] | None) -> str:
     return "" if bands is None else ", ".join(f"{band:g}" for band in bands)
 
 
+def parse_band_max_spl(text: str) -> dict[str, float] | None:
+    """Parse a 'freq:dB' pair list ("63:120, 125:125") into a band_max_spl_db dict.
+
+    UI-form helper for the Model dialog (lives here, not in models.py, which
+    changes only for file-format reasons — same precedent as
+    parse_frequency_bands). Empty text = None (no per-band data). Keys mirror
+    the file schema (any non-empty string); values must be numbers.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    result: dict[str, float] = {}
+    for part in stripped.replace(",", " ").split():
+        freq, separator, db = part.partition(":")
+        if not separator or not freq:
+            raise FormatError(
+                f"invalid per-band max SPL {text!r}: "
+                "expected 'freq:dB' pairs like \"63:120 125:125\""
+            )
+        try:
+            result[freq] = float(db)
+        except ValueError:
+            raise FormatError(
+                f"invalid per-band max SPL {text!r}: {db!r} is not a number"
+            ) from None
+    return result
+
+
+def format_band_max_spl(bands: dict[str, float] | None) -> str:
+    """Inverse of parse_band_max_spl for display in the Model dialog."""
+    return "" if bands is None else ", ".join(f"{freq}:{db:g}" for freq, db in bands.items())
+
+
 def create_main(presets_dir: Path = DEFAULT_PRESETS_DIR) -> Callable[[], None]:
     """Return the root page function, using the Model library in presets_dir."""
 
@@ -148,21 +197,22 @@ class ProjectPage:
 
     def build(self) -> None:
         ui.label("Coverage").classes("text-h4")
-        if self._preset_error is not None:
-            ui.label(f"Preset library error: {self._preset_error}").classes("text-negative")
-        else:
-            names = ", ".join(self._library.names) or "(none)"
-            ui.label(f"Model library ({self._presets_dir}): {names}").classes("text-caption")
         with ui.row():
             ui.button("New Project", on_click=self._new_project)
             ui.button("Open Project…", on_click=self._open_project)
             ui.button("Save", on_click=self._save).mark("toolbar-save")
             ui.button("Save As…", on_click=self._save_as)
         self._path_label = ui.label("").classes("text-caption")
+        self._library_container = ui.column().classes("w-full")
         self._floorplan_container = ui.column().classes("w-full")
         self._run_container = ui.column().classes("w-full")
         self._form_container = ui.column().classes("w-full")
+        # Dialogs are parented here, not in the card that opened them: the
+        # library card is cleared on every re-render, which would delete a
+        # dialog parented inside it (double-delete on close).
+        self._dialog_layer = ui.column()
         self._update_path_label()
+        self._render_library()
         self._render_editor()
 
     def _update_path_label(self) -> None:
@@ -995,6 +1045,269 @@ class ProjectPage:
         """Color-range edit: re-render the heatmap scale from the existing Result (no re-Run)."""
         if self._result is not None and self._heatmap is not None:
             self._heatmap.update_figure(self._build_figure(self._result))
+
+    # -- Preset library (ticket 11) ---------------------------------------------
+
+    def _render_library(self) -> None:
+        """The Preset library card: every Model with edit/duplicate/delete, plus New Model.
+
+        Judgment call (flagged for review): the editing UI lives here, as a
+        card on the main page above the floor-plan editor — the library is
+        app-level state (not Project-scoped), so the card renders even with no
+        Project open, and it sits outside the Project form column.
+        """
+        self._library_container.clear()
+        with self._library_container:
+            with ui.card().classes("w-full"):
+                ui.label("Preset library").classes("text-h6")
+                ui.label(
+                    f"Models as JSON files in {self._presets_dir}, referenced by name from "
+                    "Sources — edits propagate to every Project and Run referencing them."
+                ).classes("text-caption")
+                if self._preset_error is not None:
+                    ui.label(f"Preset library error: {self._preset_error}").classes("text-negative")
+                for i, model in enumerate(self._library):
+                    with ui.row().classes("items-center").mark(f"library-model-{i}"):
+                        ui.label(model.name).mark(f"library-model-name-{i}")
+                        ui.label(
+                            f"{model.sensitivity_db:g} dB · {model.power_w:g} W · "
+                            f"{model.pattern_h_deg:g}° x {model.pattern_v_deg:g}°"
+                        ).classes("text-caption")
+                        ui.button(
+                            "Edit",
+                            on_click=lambda _, m=model: self._open_model_dialog(m, m.name),
+                        ).mark(f"library-edit-{i}")
+                        ui.button(
+                            "Duplicate",
+                            on_click=lambda _, n=model.name: self._duplicate_model(n),
+                        ).mark(f"library-duplicate-{i}")
+                        ui.button(
+                            "Delete",
+                            on_click=lambda _, n=model.name: self._ask_delete_model(n),
+                        ).mark(f"library-delete-{i}")
+                ui.button("New Model", on_click=self._open_new_model_dialog).mark("library-new")
+
+    def _referencing_sources(self, model_name: str) -> list[str]:
+        """Sources of the open Project referencing the Model, as 'Variant/Source' names."""
+        project = self._project
+        if project is None:
+            return []
+        return [
+            f"{variant.name}/{source.name}"
+            for variant in project.variants
+            for source in variant.sources
+            if source.model == model_name
+        ]
+
+    def _after_library_change(self) -> Coroutine[Any, Any, None] | None:
+        """Reload the library from disk after a preset edit and propagate it.
+
+        Propagation mechanism (ticket 11): Runs resolve Models from the library
+        at Run time (run_variant -> library.require), so reloading the library
+        from disk after every save makes the new Model values visible to every
+        subsequent Run of every Project. The open Project's Source Model selects
+        and the floor-plan editor follow the reloaded library, and the selected
+        Variant is re-run so the displayed Result reflects the edit.
+        """
+        try:
+            self._library = load_preset_library(self._presets_dir)
+        except FormatError as e:
+            self._preset_error = str(e)
+            ui.notify(f"Preset library could not be reloaded: {e}", type="negative")
+            return None
+        self._preset_error = None
+        self.floorplan.set_library(self._library)
+        self._render_library()
+        self._render_forms()
+        return self._auto_resim()
+
+    def _dismissible_dialog(self) -> tuple[ui.dialog, Callable[[], None]]:
+        """A dialog plus its close function; deletes itself when dismissed (ESC/backdrop).
+
+        The dialog is parented in the page's dialog layer (never cleared by
+        re-renders), so close() can delete it exactly once.
+        """
+        dialog = ui.dialog(value=True)
+        finishing = False
+
+        def close() -> None:
+            nonlocal finishing
+            if finishing:
+                return
+            finishing = True
+            dialog.close()
+            dialog.delete()
+
+        def on_value_change(e: ValueChangeEventArguments) -> None:
+            if not e.value and not finishing:
+                dialog.delete()
+
+        dialog.on_value_change(on_value_change)
+        return dialog, close
+
+    def _open_new_model_dialog(self) -> None:
+        """New Model: a valid draft under a unique name, edited in the Model dialog."""
+        draft = Model(
+            name=unique_model_name("New Model", self._library.names),
+            sensitivity_db=98.0,
+            power_w=100.0,
+            peak_power_w=None,
+            max_spl_continuous_db=118.0,  # 98 + 10log10(100 W)
+            max_spl_peak_db=None,
+            datasheet_max_spl_db=None,
+            pattern_h_deg=90.0,
+            pattern_v_deg=60.0,
+            lf_f10_hz=None,
+            pattern_full_hz=1000.0,
+            pattern_omni_hz=125.0,
+            band_max_spl_db=None,
+        )
+        self._open_model_dialog(draft, None)
+
+    def _open_model_dialog(self, model: Model, original_name: str | None) -> None:
+        """The Model create/edit dialog over the full Model field set.
+
+        ``original_name`` is None for create, else the name the Model is
+        currently stored under (a changed name in the dialog is a rename).
+        Widgets bind to a draft copy, so cancelling changes nothing.
+        """
+        draft = replace(model)
+        with self._dialog_layer:
+            dialog, close = self._dismissible_dialog()
+            with dialog, ui.card().classes("min-w-96"):
+                title = "New Model" if original_name is None else f"Edit Model {original_name!r}"
+                ui.label(title).classes("text-h6").mark("model-dialog-title")
+                ui.input("Name", value=draft.name).bind_value(draft, "name").mark(
+                    "model-dialog-name"
+                )
+                number_fields = [
+                    ("Sensitivity (dB @ 1 W / 1 m)", "sensitivity_db", 0.1, False),
+                    ("Continuous power (W)", "power_w", 10.0, False),
+                    ("Peak power (W, empty = none)", "peak_power_w", 10.0, True),
+                    ("Max SPL continuous (dB)", "max_spl_continuous_db", 0.1, False),
+                    ("Max SPL peak (dB, empty = none)", "max_spl_peak_db", 0.1, True),
+                    ("Datasheet max SPL (dB, empty = none)", "datasheet_max_spl_db", 0.1, True),
+                    ("Horizontal pattern (deg)", "pattern_h_deg", 1.0, False),
+                    ("Vertical pattern (deg)", "pattern_v_deg", 1.0, False),
+                    ("LF -10 dB point (Hz, empty = none)", "lf_f10_hz", 1.0, True),
+                    ("Pattern full above (Hz)", "pattern_full_hz", 100.0, False),
+                    ("Pattern omni below (Hz)", "pattern_omni_hz", 10.0, False),
+                ]
+                with ui.grid(columns=2).classes("w-full"):
+                    for label, prop, step, optional in number_fields:
+                        widget = ui.number(label, value=getattr(draft, prop), step=step)
+                        if optional:
+                            widget.props("clearable")
+                        widget.bind_value(draft, prop).mark(f"model-dialog-{prop}")
+                band_input = ui.input(
+                    "Per-band max SPL (Hz:dB pairs, empty = none)",
+                    value=format_band_max_spl(draft.band_max_spl_db),
+                ).mark("model-dialog-band_max_spl_db")
+                with ui.row():
+                    ui.button("Cancel", on_click=close).mark("model-dialog-cancel")
+                    ui.button(
+                        "Save",
+                        on_click=lambda: self._save_model_dialog(
+                            draft, original_name, band_input, close
+                        ),
+                    ).mark("model-dialog-save")
+
+    def _save_model_dialog(
+        self,
+        draft: Model,
+        original_name: str | None,
+        band_input: ValueElement,
+        close: Callable[[], None],
+    ) -> Coroutine[Any, Any, None] | None:
+        """Validate and persist the dialog's Model, then propagate the change.
+
+        Runs while the dialog tree is still alive (ui.notify needs the event
+        context — same precedent as FileBrowserDialog); the dialog is closed
+        last. Returns the auto re-Run coroutine so the event dispatch awaits it.
+        """
+        try:
+            draft.band_max_spl_db = parse_band_max_spl(str(band_input.value or ""))
+        except FormatError as e:
+            ui.notify(str(e), type="negative")
+            return None
+        if original_name is not None and draft.name != original_name:
+            # rename safety: same policy as delete (judgment call, flagged) —
+            # blocked while the open Project references the old name
+            refs = self._referencing_sources(original_name)
+            if refs:
+                ui.notify(
+                    f"Cannot rename Model {original_name!r} to {draft.name!r}: referenced by "
+                    f"Source(s) {', '.join(refs)} in the open Project. "
+                    "Reassign those Sources first.",
+                    type="warning",
+                )
+                return None
+        try:
+            if original_name is None:
+                create_model(self._presets_dir, draft)
+                ui.notify(f"Created Model {draft.name!r}", type="positive")
+            else:
+                update_model(self._presets_dir, draft, original_name=original_name)
+                ui.notify(f"Saved Model {draft.name!r}", type="positive")
+        except FormatError as e:
+            ui.notify(str(e), type="negative")
+            return None
+        result = self._after_library_change()
+        close()
+        return result
+
+    def _duplicate_model(self, name: str) -> Coroutine[Any, Any, None] | None:
+        """Duplicate a Model under a unique name ('X copy', 'X copy 2', …)."""
+        try:
+            copy = duplicate_model(self._presets_dir, name)
+        except FormatError as e:
+            ui.notify(str(e), type="negative")
+            return None
+        ui.notify(f"Duplicated Model {name!r} as {copy.name!r}", type="positive")
+        return self._after_library_change()
+
+    def _ask_delete_model(self, name: str) -> None:
+        """Delete safety (judgment call, flagged for review): deleting a Model the
+        open Project references is BLOCKED (message names the referencing
+        Sources); otherwise a confirm dialog. Projects on disk are not loaded,
+        so they are protected by the schema instead — they warn on open and
+        refuse to save while the reference dangles (ticket 02 behavior).
+        """
+        refs = self._referencing_sources(name)
+        if refs:
+            ui.notify(
+                f"Cannot delete Model {name!r}: referenced by Source(s) {', '.join(refs)} "
+                "in the open Project. Reassign those Sources first.",
+                type="warning",
+            )
+            return
+        with self._dialog_layer:
+            dialog, close = self._dismissible_dialog()
+            with dialog, ui.card():
+                ui.label(f"Delete Model {name!r}?").classes("text-h6")
+                ui.label(
+                    "Projects on disk that reference this Model will warn on open and refuse "
+                    "to save until the reference is fixed."
+                ).classes("text-caption")
+                with ui.row():
+                    ui.button("Cancel", on_click=close).mark("library-delete-cancel")
+                    ui.button("Delete", on_click=lambda: self._do_delete_model(name, close)).mark(
+                        "library-delete-confirm"
+                    )
+
+    def _do_delete_model(
+        self, name: str, close: Callable[[], None]
+    ) -> Coroutine[Any, Any, None] | None:
+        try:
+            delete_model(self._presets_dir, name)
+        except FormatError as e:
+            ui.notify(str(e), type="negative")
+            close()
+            return None
+        ui.notify(f"Deleted Model {name!r}", type="positive")
+        result = self._after_library_change()
+        close()
+        return result
 
     # -- Project file I/O --------------------------------------------------------
 

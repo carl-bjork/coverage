@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "name": "C5215-L MKIII",
+  "sensitivity_db": 101.0,
+  "power_w": 500.0,
+  "peak_power_w": 2000.0,
+  "max_spl_continuous_db": 128.0,
+  "max_spl_peak_db": 134.0,
+  "datasheet_max_spl_db": 134.0,
+  "pattern_h_deg": 60.0,
+  "pattern_v_deg": 40.0,
+  "lf_f10_hz": 48.0,
+  "pattern_full_hz": 1000.0,
+  "pattern_omni_hz": 125.0,
+  "band_max_spl_db": null
+}
