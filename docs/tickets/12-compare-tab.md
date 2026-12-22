@@ -4,7 +4,7 @@
 
 Decision source: wayfinder ticket ["Design the Variant comparison view"](../spec/issues/13-comparison-views.md).
 
-**Blocked by:** 05 (Metrics + Receivers), 07 (Line Arrays)
+**Blocked by:** 05 (Metrics + Receivers)
 
 **Status:** ready-for-agent
 
@@ -12,4 +12,7 @@ Decision source: wayfinder ticket ["Design the Variant comparison view"](../spec
 - [ ] Compare button runs all selected Variants sequentially as one action
 - [ ] Table shows the 8 Audience metrics with best value per row highlighted
 - [ ] Difference map for a selected pair (A−B, diverging scale, 0-centered)
-- [ ] Works with both point Sources and Line Arrays
+- [ ] Works with point Sources
+
+**Deferred to the line-array effort (pinned 07/08):**
+- [ ] Works with Line Arrays

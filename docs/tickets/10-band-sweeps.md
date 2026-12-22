@@ -1,6 +1,6 @@
 # 10: Band sweeps
 
-**What to build:** Band-mode Runs (wayfinder tickets "Catalog the free-field decision metrics" and "Decide the line-array source model"): octave-band sweeps producing per-band Results with per-band metric reporting (headroom n/a per band — per-band max SPL is not modeled). Per-band Receiver SPL with limit checks. Summation policy per source type: Line Arrays always coherent at all frequencies; point sources auto = coherent below 250 Hz in band mode, incoherent otherwise; explicit coherent mode requires a frequency band.
+**What to build:** Band-mode Runs (wayfinder tickets "Catalog the free-field decision metrics" and "Decide the line-array source model"): octave-band sweeps producing per-band Results with per-band metric reporting (headroom n/a per band — per-band max SPL is not modeled). Per-band Receiver SPL with limit checks. Summation policy for point sources: auto = coherent below 250 Hz in band mode, incoherent otherwise; explicit coherent mode requires a frequency band. **Scope note (2026-12-21, point-source-first):** the Line Array summation policy (always coherent at all frequencies) is deferred to the line-array effort (pinned 07/08).
 
 Decision source: wayfinder tickets ["Catalog the free-field decision metrics"](../spec/issues/08-metrics-catalog.md) and ["Decide the line-array source model"](../spec/issues/05-decide-line-array-model.md).
 
@@ -10,7 +10,7 @@ Decision source: wayfinder tickets ["Catalog the free-field decision metrics"](.
 
 - [ ] Band sweep produces per-band heatmaps/metrics, selectable in the UI
 - [ ] Per-band metrics reported; headroom shown as n/a
-- [ ] Summation policy follows source type and frequency
+- [ ] Summation policy follows source type and frequency (point sources now; Line Arrays deferred to the pinned line-array effort)
 - [ ] Per-band Receiver SPL with limit checks
 
 ---

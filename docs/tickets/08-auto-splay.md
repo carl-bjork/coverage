@@ -6,7 +6,7 @@ Decision source: wayfinder ticket ["Decide the line-array source model"](../spec
 
 **Blocked by:** 07 (Line Arrays)
 
-**Status:** ready-for-agent
+**Status:** pinned — deferred with ticket 07 (point-source-first scope, 2026-12-21). Array-only feature; unpin together with 07.
 
 - [ ] Auto-splay computes splay angles from the Audience polygon
 - [ ] Hardware splay-step snapping applied

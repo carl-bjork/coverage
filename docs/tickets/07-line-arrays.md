@@ -6,7 +6,7 @@ Decision source: wayfinder ticket ["Decide the line-array source model"](../spec
 
 **Blocked by:** 05 (Metrics + Receivers)
 
-**Status:** ready-for-agent
+**Status:** pinned — deferred by user decision (point-source-first scope, 2026-12-21). Not on the frontier; unpin to work it. The point-source ship (tickets 06, 09, 10, 11, 12, 13) proceeds without it; the CLI is retired at that ship per user decision, so line-array work pauses until this lands in the app (engine machinery intact; CLI recoverable from git history).
 
 - [ ] Line Array placed and configured (Model, Element count, rig point, yaw, manual splay) in the editor
 - [ ] Coverage map sums Elements coherently at all frequencies
