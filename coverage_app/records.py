@@ -8,6 +8,7 @@ holding the artifacts of one persisted Result:
     results/<project-file-stem>/<YYYYMMDD-HHMMSS>-<variant-slug>/
         inputs.json    what was run (inputs snapshot, see below)
         metrics.json   the Result's Metrics, Receiver checks, cap check
+        metrics.csv    the full Metric set as CSV (user ruling: JSON and CSV)
         coverage.csv   the coverage map, one row per grid point
         coverage.png   the coverage map, rendered server-side via matplotlib
     results/<project-file-stem>/index.json
@@ -22,7 +23,14 @@ Judgment calls (flagged for review):
   own structure decision says "the Project file stores inputs only", and
   rewriting the Project file on every Simulate would entangle run records with
   unsaved edits and save-time validation. The "noting what was run" half is
-  satisfied by inputs.json inside each run directory.
+  satisfied by inputs.json inside each run directory. User ruling (ticket 06
+  code review): accepted as a spec-09 amendment — the list stays in
+  results/<project-stem>/index.json.
+- **Metrics as JSON and CSV (user ruling, spec-09 amendment).** Ticket 06 says
+  "metrics as JSON"; spec 09 says "metrics as JSON/CSV". User ruling (ticket 06
+  code review): write both — metrics.json (the full Result document) and
+  metrics.csv (the full Metric set as metric,value rows, the engine's
+  summary.csv convention).
 - **Per-Project subdirectory.** results/ sits next to the Project file, but
   the run records live one level down in a subdirectory named after the
   Project file's stem, so two Project files sharing one directory never mix
@@ -34,12 +42,15 @@ Judgment calls (flagged for review):
   independent of later preset-library edits (spec ticket 09 determinism:
   Project file + preset library together reproduce any Run).
 - **Writers.** The PNG reuses engine.write_png read-only (identical rendering
-  to the CLI, matplotlib Agg server-side, no engine changes). The CSV is
+  to the CLI, matplotlib Agg server-side, no engine changes). The map CSV is
   written here instead of reusing engine.write_csvs: that writer needs
   per-Source maps, which the ephemeral Result deliberately does not retain
-  (recomputing them would duplicate the Run's compute), and the ticket
-  specifies metrics as JSON — the engine's summary.csv would duplicate
-  metrics.json.
+  (recomputing them would duplicate the Run's compute); the engine's
+  summary.csv is not reused either — Metrics live in metrics.json and
+  metrics.csv per the user ruling above.
+- **No partial run directories.** If an artifact write fails after mkdir, the
+  partial run directory is removed before the error is re-raised (review fix);
+  the index is written last and stays clean.
 - **Index consistency.** index.json is written after the artifacts; listing
   skips entries whose run directory was deleted manually, so manual cleanup
   never breaks the UI list.
@@ -52,6 +63,7 @@ from __future__ import annotations
 
 import csv
 import re
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -82,8 +94,23 @@ FORMAT_VERSION = 1
 RESULTS_DIR_NAME = "results"
 INDEX_FILE_NAME = "index.json"
 
-HEADLINE_METRIC_KEYS = ("min_db", "avg_db", "max_db", "uniformity_db", "coverage_pct")
-"""The Metrics carried in the index entry for list display (full set in metrics.json)."""
+CATALOG_METRIC_KEYS = (
+    "power_for_worst_seat_target_w",
+    "coverage_at_rated_power_pct",
+    "min_db_at_rated_power",
+    "headroom_at_worst_seat_db",
+    "std_db",
+    "within_pm3db_pct",
+    "within_pm6db_pct",
+    "avg_db",
+)
+"""The 8 Audience Metrics of the spec-08 catalog, carried in each index entry.
+
+This tuple is the storage contract of index.json — it is what the UI's
+run-record list shows (review fix: the full catalog, not a headline subset).
+Labels and formats are presentation and live in main.py's AUDIENCE_METRICS;
+keep the two in sync (a test asserts it). Values may be None (band mode,
+ticket 10)."""
 
 
 @dataclass
@@ -100,7 +127,7 @@ class RunRecord:
     summation: str
     drive_power_w: float  # per-Source drive power actually used (after calibration)
     target_spl_db: float
-    metrics: dict[str, Any]  # headline Metrics (HEADLINE_METRIC_KEYS), values may be None
+    metrics: dict[str, Any]  # the catalog Metrics (CATALOG_METRIC_KEYS), values may be None
 
 
 def results_dir(project_path: Path) -> Path:
@@ -212,6 +239,23 @@ def _write_coverage_csv(path: Path, result: Result) -> None:
         raise FormatError(f"{path}: cannot write file: {e}") from e
 
 
+def _write_metrics_csv(path: Path, result: Result) -> None:
+    """The full Metric set as CSV: metric,value rows (engine summary.csv convention).
+
+    User ruling (ticket 06 code review, spec-09 amendment): metrics are written
+    as JSON *and* CSV — metrics.json keeps the full Result document, this file
+    carries every Metric of result.metrics ("n/a" for None, like the engine).
+    """
+    try:
+        with path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["metric", "value"])
+            for key, value in result.metrics.items():
+                writer.writerow([key, "n/a" if value is None else value])
+    except OSError as e:
+        raise FormatError(f"{path}: cannot write file: {e}") from e
+
+
 def _write_coverage_png(path: Path, project: Project, variant: Variant, result: Result) -> None:
     """The coverage map as PNG, via the engine's writer (read-only reuse).
 
@@ -219,7 +263,11 @@ def _write_coverage_png(path: Path, project: Project, variant: Variant, result: 
     produces byte-comparable output to the CLI's PNG export; the Audience mask
     is recomputed here because the ephemeral Result does not retain it.
     """
-    speakers = [
+    # The payload shape (keys "name"/"position") is forced by the engine's
+    # write_png API — the keys stay as the engine expects, but the local name
+    # is GLOSSARY-compliant (Source); the engine's pre-glossary "speakers"
+    # identifier is not copied into new code (AGENTS.md engine exception).
+    source_dicts = [
         {"name": source.name, "position": [source.position.x, source.position.y, source.position.z]}
         for source in variant.sources
     ]
@@ -228,7 +276,7 @@ def _write_coverage_png(path: Path, project: Project, variant: Variant, result: 
     try:
         engine.write_png(
             result.spl_db,
-            speakers,
+            source_dicts,
             result.xs,
             result.ys,
             {"listener_height": project.venue.ear_height_m},
@@ -256,10 +304,12 @@ def write_run_record(
 ) -> RunRecord:
     """Persist an already-computed Result as a run record next to the Project file.
 
-    Writes the run directory (inputs.json, metrics.json, coverage.csv,
-    coverage.png) and appends the record's metadata to index.json. ``now``
-    injects the timestamp (tests); default is the current UTC time. Raises
-    FormatError on any read/write/validation problem.
+    Writes the run directory (inputs.json, metrics.json, metrics.csv,
+    coverage.csv, coverage.png) and appends the record's metadata to
+    index.json. ``now`` injects the timestamp (tests); default is the
+    current UTC time. Raises FormatError on any read/write/validation
+    problem; a failed artifact write removes the partial run directory
+    again (no orphans on disk).
     """
     timestamp = now if now is not None else datetime.now(UTC)
     out_root = results_dir(project_path)
@@ -274,10 +324,18 @@ def write_run_record(
     except OSError as e:
         raise FormatError(f"{run_dir}: cannot create run record directory: {e}") from e
 
-    save_json_file(_inputs_snapshot(project, variant, result, library), run_dir / "inputs.json")
-    save_json_file(_metrics_document(variant, result), run_dir / "metrics.json")
-    _write_coverage_csv(run_dir / "coverage.csv", result)
-    _write_coverage_png(run_dir / "coverage.png", project, variant, result)
+    try:
+        save_json_file(_inputs_snapshot(project, variant, result, library), run_dir / "inputs.json")
+        save_json_file(_metrics_document(variant, result), run_dir / "metrics.json")
+        _write_metrics_csv(run_dir / "metrics.csv", result)
+        _write_coverage_csv(run_dir / "coverage.csv", result)
+        _write_coverage_png(run_dir / "coverage.png", project, variant, result)
+    except Exception:
+        # review fix: an artifact write failure must not leave an orphaned
+        # partial run directory on disk (the index is written afterwards and
+        # stays clean) — remove the partial directory, then re-raise
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
 
     record = RunRecord(
         dir_name=dir_name,
@@ -286,7 +344,7 @@ def write_run_record(
         summation=result.summation,
         drive_power_w=result.drive_power_w,
         target_spl_db=result.target_spl_db,
-        metrics=_jsonable({key: result.metrics.get(key) for key in HEADLINE_METRIC_KEYS}),
+        metrics=_jsonable({key: result.metrics.get(key) for key in CATALOG_METRIC_KEYS}),
     )
     # index last: a failed artifact write must not leave a dangling index entry
     index["runs"].append(_record_to_dict(record))
@@ -311,42 +369,37 @@ def _record_to_dict(record: RunRecord) -> dict[str, Any]:
     }
 
 
+_RECORD_FIELD_SPECS = (
+    # (index.json key, RunRecord attribute, validator) — reviewed fix: one
+    # field-spec loop instead of six near-identical require_str/require_number
+    # blocks
+    ("dir", "dir_name", require_str),
+    ("timestamp", "timestamp", require_str),
+    ("variant", "variant_name", require_str),
+    ("summation", "summation", require_str),
+    ("drive_power_w", "drive_power_w", require_number),
+    ("target_spl_db", "target_spl_db", require_number),
+)
+
+
 def _parse_record(data: Any, source: str, path: str) -> RunRecord:
     d = require_dict(data, source, path)
+    fields: dict[str, Any] = {
+        attr: validate(require_key(d, key, source, f"{path}.{key}"), source, f"{path}.{key}")
+        for key, attr, validate in _RECORD_FIELD_SPECS
+    }
     metrics_data = require_dict(
         require_key(d, "metrics", source, f"{path}.metrics"), source, f"{path}.metrics"
     )
-    metrics = {
+    fields["metrics"] = {
         key: optional_number(
             require_key(metrics_data, key, source, f"{path}.metrics.{key}"),
             source,
             f"{path}.metrics.{key}",
         )
-        for key in HEADLINE_METRIC_KEYS
+        for key in CATALOG_METRIC_KEYS
     }
-    return RunRecord(
-        dir_name=require_str(require_key(d, "dir", source, f"{path}.dir"), source, f"{path}.dir"),
-        timestamp=require_str(
-            require_key(d, "timestamp", source, f"{path}.timestamp"), source, f"{path}.timestamp"
-        ),
-        variant_name=require_str(
-            require_key(d, "variant", source, f"{path}.variant"), source, f"{path}.variant"
-        ),
-        summation=require_str(
-            require_key(d, "summation", source, f"{path}.summation"), source, f"{path}.summation"
-        ),
-        drive_power_w=require_number(
-            require_key(d, "drive_power_w", source, f"{path}.drive_power_w"),
-            source,
-            f"{path}.drive_power_w",
-        ),
-        target_spl_db=require_number(
-            require_key(d, "target_spl_db", source, f"{path}.target_spl_db"),
-            source,
-            f"{path}.target_spl_db",
-        ),
-        metrics=metrics,
-    )
+    return RunRecord(**fields)
 
 
 def _load_index(out_root: Path) -> dict[str, Any]:

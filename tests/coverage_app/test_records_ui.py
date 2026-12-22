@@ -2,103 +2,44 @@
 
 Drives the real page (coverage_app.main.ProjectPage) in NiceGUI's user
 simulation: the Simulate button writes a run record to results/ next to the
-saved Project file and the Run card lists it with its Metrics; automatic
-re-simulations after an edit write nothing new; an unsaved Project runs
-ephemerally, notifies, and writes nothing.
+saved Project file and the Run card lists it with its full Metric catalog;
+automatic re-simulations after an edit write nothing new; an unsaved Project
+runs ephemerally, notifies, and writes nothing; the Project-scoped record
+list stays visible when no Variant is selected (review fix).
 
 End-to-end workflow tests are marked @pytest.mark.integration per AGENTS.md.
-All disk assertions use tmp_path.
+All disk assertions use tmp_path. Shared user-simulation drives live in
+helpers.py.
 """
 
-import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any
 
 import pytest
+from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
+    anyio_backend,
+    find_one,
+    open_new_project_with_source,
+    set_value,
+    snapshot_tree,
+    wait_until,
+    write_seed_model,
+)
 from nicegui.testing.user import User
-from nicegui.testing.user_interaction import UserInteraction
 from nicegui.testing.user_simulation import user_simulation
 
 from coverage_app.main import ProjectPage
-from coverage_app.models import Model, save_model
-from coverage_app.records import list_run_records, results_dir
-
-
-def _write_seed_model(directory: Path, name: str = "TestBox") -> None:
-    save_model(
-        Model(
-            name=name,
-            sensitivity_db=98.0,
-            power_w=300.0,
-            peak_power_w=1200.0,
-            max_spl_continuous_db=122.0,
-            max_spl_peak_db=128.0,
-            datasheet_max_spl_db=128.0,
-            pattern_h_deg=90.0,
-            pattern_v_deg=50.0,
-            lf_f10_hz=55.0,
-            pattern_full_hz=1000.0,
-            pattern_omni_hz=125.0,
-            band_max_spl_db=None,
-        ),
-        directory / f"{name}.json",
-    )
-
-
-def find_one(user: User, marker: str) -> Any:
-    """The single element carrying the marker (asserts uniqueness)."""
-    elements = list(user.find(marker=marker).elements)
-    assert len(elements) == 1, (
-        f"expected exactly one element marked {marker!r}, got {len(elements)}"
-    )
-    return elements[0]
-
-
-def set_value(interaction: UserInteraction, value: Any) -> None:
-    """Set a value element's value through its browser event (exactly one element expected)."""
-    elements = list(interaction.elements)
-    assert len(elements) == 1, f"expected exactly one element, got {len(elements)}"
-    element = elements[0]
-    interaction.trigger(f"update:{element.VALUE_PROP}", value)
-
-
-async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
-    """Poll until the predicate holds (lets scheduled re-Run tasks execute)."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not predicate():
-        if loop.time() > deadline:
-            raise AssertionError("condition not met within timeout")
-        await asyncio.sleep(0.02)
-
-
-def _snapshot_tree(root: Path) -> list[str]:
-    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
+from coverage_app.records import CATALOG_METRIC_KEYS, list_run_records, results_dir
 
 
 @pytest.fixture
 async def page(tmp_path: Path) -> AsyncGenerator[tuple[ProjectPage, User]]:
     presets = tmp_path / "presets"
     presets.mkdir()
-    _write_seed_model(presets)
+    write_seed_model(presets)
     project_page = ProjectPage(presets)
     async with user_simulation(root=project_page.build) as user:
         yield project_page, user
-
-
-async def open_new_project_with_source(user: User, page: ProjectPage) -> None:
-    """New Project + one Source (default position inside the Venue) + first auto re-Run."""
-    await user.open("/")
-    user.find("New Project").click()
-    await user.should_see("Floor-plan editor")
-    user.find("Add Source").click()
-    await wait_until(lambda: page.result is not None)
 
 
 async def save_project_as(user: User, directory: Path, name: str = "hall.json") -> Path:
@@ -112,6 +53,12 @@ async def save_project_as(user: User, directory: Path, name: str = "hall.json") 
     path = directory / name
     assert path.exists(), "project file was not written"
     return path
+
+
+def test_index_metric_keys_match_the_ui_metric_catalog() -> None:
+    """records.CATALOG_METRIC_KEYS (index.json storage contract) and
+    ProjectPage.AUDIENCE_METRICS (presentation) must not drift apart."""
+    assert list(CATALOG_METRIC_KEYS) == [key for _, key, _ in ProjectPage.AUDIENCE_METRICS]
 
 
 # ---------------------------------------------------------------------------
@@ -139,26 +86,27 @@ async def test_simulate_on_saved_project_writes_record_and_lists_it(
     assert out_root == tmp_path / "results" / "hall"
     run_dirs = [p for p in out_root.iterdir() if p.is_dir()]
     assert len(run_dirs) == 1
-    for name in ("inputs.json", "metrics.json", "coverage.csv", "coverage.png"):
+    for name in ("inputs.json", "metrics.json", "metrics.csv", "coverage.csv", "coverage.png"):
         assert (run_dirs[0] / name).is_file(), f"missing artifact {name}"
 
-    # the UI lists the record with its Metrics
+    # the UI lists the record with its full Metric catalog (review fix: all 8
+    # Audience metrics of spec ticket 08, not a headline subset)
     await user.should_see(marker="run-record-0")
     assert find_one(user, "run-record-variant-0").text == "Variant A"
-    metrics_text = find_one(user, "run-record-metrics-0").text
     result = project_page.result
     assert result is not None
-    assert f"min {result.metrics['min_db']:.1f}" in metrics_text
-    assert f"avg {result.metrics['avg_db']:.1f}" in metrics_text
-    assert f"max {result.metrics['max_db']:.1f}" in metrics_text
-    assert f"coverage {result.metrics['coverage_pct']:.1f}%" in metrics_text
+    for label, key, fmt in ProjectPage.AUDIENCE_METRICS:
+        value = result.metrics[key]
+        expected = "n/a" if value is None else fmt.format(value)
+        assert find_one(user, f"run-record-metric-{key}-0").text == f"{label}: {expected}"
 
     # the index agrees with what the UI shows
     records = list_run_records(path)
     assert len(records) == 1
     assert records[0].dir_name == run_dirs[0].name
     assert records[0].variant_name == "Variant A"
-    assert records[0].metrics["min_db"] == pytest.approx(result.metrics["min_db"])
+    assert set(records[0].metrics) == set(CATALOG_METRIC_KEYS)
+    assert records[0].metrics["avg_db"] == pytest.approx(result.metrics["avg_db"])
 
 
 @pytest.mark.anyio
@@ -173,7 +121,7 @@ async def test_auto_resim_after_edit_writes_nothing_new(
     await wait_until(lambda: any("Run record saved" in m for m in user.notify.messages))
     assert len(list_run_records(path)) == 1
 
-    tree_before = _snapshot_tree(tmp_path)
+    tree_before = snapshot_tree(tmp_path)
     result_before = project_page.result
     assert result_before is not None
 
@@ -188,7 +136,7 @@ async def test_auto_resim_after_edit_writes_nothing_new(
     )
 
     # zero disk writes: the tree is unchanged and the list still shows one record
-    assert _snapshot_tree(tmp_path) == tree_before
+    assert snapshot_tree(tmp_path) == tree_before
     assert len(list_run_records(path)) == 1
     await user.should_see(marker="run-record-0")
     await user.should_not_see(marker="run-record-1")
@@ -203,7 +151,7 @@ async def test_simulate_on_unsaved_project_notifies_and_writes_nothing(
     await open_new_project_with_source(user, project_page)
     await user.should_see(marker="run-records-hint")
 
-    tree_before = _snapshot_tree(tmp_path)
+    tree_before = snapshot_tree(tmp_path)
     result_before = project_page.result
     assert result_before is not None
 
@@ -215,6 +163,35 @@ async def test_simulate_on_unsaved_project_notifies_and_writes_nothing(
         lambda: project_page.result is not None and project_page.result is not result_before
     )
     # ... but no run record is written anywhere
-    assert _snapshot_tree(tmp_path) == tree_before
+    assert snapshot_tree(tmp_path) == tree_before
     assert not (tmp_path / "results").exists()
     await user.should_see(marker="run-records-hint")
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_run_record_list_stays_visible_when_no_variant_is_selected(
+    page: tuple[ProjectPage, User], tmp_path: Path
+) -> None:
+    """Regression (review fix): the run-record list is Project-scoped — it must
+    render even when no Variant is selected. _render_run used to early-return
+    at the Variant check before rendering the list.
+
+    The no-Variant state is defensive (the Project schema always has at least
+    one Variant, so normal edits cannot reach it), so the test sets it
+    directly and re-renders the Run card.
+    """
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)
+    path = await save_project_as(user, tmp_path)
+    user.find(marker="run-simulate").click()
+    await wait_until(lambda: any("Run record saved" in m for m in user.notify.messages))
+    await user.should_see(marker="run-record-0")
+
+    project_page._canvas_variant = None  # pylint: disable=protected-access
+    project_page._render_run()  # pylint: disable=protected-access
+
+    await user.should_see("No Variant selected.")
+    await user.should_see(marker="run-record-0")
+    assert find_one(user, "run-record-variant-0").text == "Variant A"
+    assert len(list_run_records(path)) == 1

@@ -9,60 +9,28 @@ tree, event handlers, bindings and dialogs. Value edits go through the same
 import json
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any
 
 import pytest
+from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
+    anyio_backend,
+    set_value,
+    write_seed_model,
+)
 from nicegui.testing.user import User
-from nicegui.testing.user_interaction import UserInteraction
 from nicegui.testing.user_simulation import user_simulation
 
 from coverage_app.jsonval import FormatError
 from coverage_app.main import create_main, format_frequency_bands, parse_frequency_bands
-from coverage_app.models import Model, save_model
 from coverage_app.project import load_project, new_project, project_to_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _write_seed_model(directory: Path, name: str = "TestBox") -> None:
-    save_model(
-        Model(
-            name=name,
-            sensitivity_db=98.0,
-            power_w=300.0,
-            peak_power_w=1200.0,
-            max_spl_continuous_db=122.0,
-            max_spl_peak_db=128.0,
-            datasheet_max_spl_db=128.0,
-            pattern_h_deg=90.0,
-            pattern_v_deg=50.0,
-            lf_f10_hz=55.0,
-            pattern_full_hz=1000.0,
-            pattern_omni_hz=125.0,
-            band_max_spl_db=None,
-        ),
-        directory / f"{name}.json",
-    )
-
-
-def set_value(interaction: UserInteraction, value: Any) -> None:
-    """Set a value element's value through its browser event (exactly one element expected)."""
-    elements = list(interaction.elements)
-    assert len(elements) == 1, f"expected exactly one element, got {len(elements)}"
-    element = elements[0]
-    interaction.trigger(f"update:{element.VALUE_PROP}", value)
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 @pytest.fixture
 async def user(tmp_path: Path) -> AsyncGenerator[User]:
     presets = tmp_path / "presets"
     presets.mkdir()
-    _write_seed_model(presets)
+    write_seed_model(presets)
     async with user_simulation(root=create_main(presets)) as simulation:
         yield simulation
 

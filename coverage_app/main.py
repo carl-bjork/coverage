@@ -730,6 +730,10 @@ class ProjectPage:
                 if project is None:
                     self._run_status.text = "No Project open — create or open one to run."
                     return
+                # The run-record list is Project-scoped, not Variant-scoped:
+                # render it BEFORE the Variant check so it cannot disappear
+                # when no Variant is selected (review fix).
+                self._render_run_records()
                 if variant is None:
                     self._run_status.text = "No Variant selected."
                     return
@@ -744,7 +748,6 @@ class ProjectPage:
                         f"(ephemeral Result, {self._result.summation} summation, "
                         f"{self._result.drive_power_w:.1f} W per Source)"
                     )
-                self._render_run_records()
                 if self._result is None:
                     return
                 result = self._result
@@ -759,11 +762,6 @@ class ProjectPage:
                 self._render_cap_check(result)
 
     # -- Run records (ticket 06) --------------------------------------------------
-
-    @staticmethod
-    def _format_record_metric(value: Any) -> str:
-        """One headline Metric of a run record; None (band mode, ticket 10) shows n/a."""
-        return "n/a" if value is None else f"{value:.1f}"
 
     def _render_run_records(self) -> None:
         """The Project's saved run records with their Metrics, newest first (ticket 06).
@@ -795,17 +793,25 @@ class ProjectPage:
                 self._render_run_record_row(record, i)
 
     def _render_run_record_row(self, record: RunRecord, index: int) -> None:
-        """One run record row: timestamp, Variant, headline Metrics."""
-        m = record.metrics
-        with ui.row().classes("items-center").mark(f"run-record-{index}"):
-            ui.label(f"{record.timestamp[:19].replace('T', ' ')} UTC").classes("text-caption")
-            ui.label(record.variant_name).mark(f"run-record-variant-{index}")
-            ui.label(
-                f"min {self._format_record_metric(m['min_db'])} / "
-                f"avg {self._format_record_metric(m['avg_db'])} / "
-                f"max {self._format_record_metric(m['max_db'])} dB · "
-                f"coverage {self._format_record_metric(m['coverage_pct'])}%"
-            ).mark(f"run-record-metrics-{index}")
+        """One run record: timestamp + Variant header, then the full Metric catalog.
+
+        Review fix: the list shows all 8 Audience Metrics of the spec-08
+        catalog (not a headline subset) — presented as a 4-column grid of
+        "label: value" captions, mirroring the Run card's Audience-metrics
+        grid. Labels/formats come from AUDIENCE_METRICS; the stored values
+        are the index entry's catalog Metrics (records.CATALOG_METRIC_KEYS).
+        """
+        with ui.column().classes("w-full").mark(f"run-record-{index}"):
+            with ui.row().classes("items-center"):
+                ui.label(f"{record.timestamp[:19].replace('T', ' ')} UTC").classes("text-caption")
+                ui.label(record.variant_name).mark(f"run-record-variant-{index}")
+            with ui.grid(columns=4).classes("w-full"):
+                for label, key, fmt in self.AUDIENCE_METRICS:
+                    value = record.metrics.get(key)
+                    text = "n/a" if value is None else fmt.format(value)
+                    ui.label(f"{label}: {text}").classes("text-caption").mark(
+                        f"run-record-metric-{key}-{index}"
+                    )
 
     # The 8 Audience metrics of spec ticket 08, in catalog order: (label, metrics key, format).
     # Values are None in band mode (ticket 10) and then display as "n/a".

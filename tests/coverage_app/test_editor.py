@@ -10,70 +10,22 @@ coordinates are computed with the editor's own public transform
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any
 
 import pytest
+from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
+    anyio_backend,
+    canvas_mouse,
+    find_one,
+    set_value,
+    write_seed_model,
+)
 from nicegui.testing.user import User
-from nicegui.testing.user_interaction import UserInteraction
 from nicegui.testing.user_simulation import user_simulation
 
 from coverage_app.editor import Mode
 from coverage_app.floorplan import COLOR_SOURCE_SELECTED, COLOR_VENUE, compute_transform
 from coverage_app.main import ProjectPage
-from coverage_app.models import Model, save_model
 from coverage_app.project import DEFAULT_SOURCE_Z_M, load_project
-
-
-def _write_seed_model(directory: Path, name: str = "TestBox") -> None:
-    save_model(
-        Model(
-            name=name,
-            sensitivity_db=98.0,
-            power_w=300.0,
-            peak_power_w=1200.0,
-            max_spl_continuous_db=122.0,
-            max_spl_peak_db=128.0,
-            datasheet_max_spl_db=128.0,
-            pattern_h_deg=90.0,
-            pattern_v_deg=50.0,
-            lf_f10_hz=55.0,
-            pattern_full_hz=1000.0,
-            pattern_omni_hz=125.0,
-            band_max_spl_db=None,
-        ),
-        directory / f"{name}.json",
-    )
-
-
-def find_one(user: User, marker: str) -> Any:
-    """The single element carrying the marker (asserts uniqueness)."""
-    elements = list(user.find(marker=marker).elements)
-    assert len(elements) == 1, (
-        f"expected exactly one element marked {marker!r}, got {len(elements)}"
-    )
-    return elements[0]
-
-
-def set_value(interaction: UserInteraction, value: Any) -> None:
-    """Set a value element's value through its browser event (exactly one element expected)."""
-    elements = list(interaction.elements)
-    assert len(elements) == 1, f"expected exactly one element, got {len(elements)}"
-    element = elements[0]
-    interaction.trigger(f"update:{element.VALUE_PROP}", value)
-
-
-def canvas_mouse(user: User, event_type: str, px: float, py: float, buttons: int = 0) -> None:
-    """Send a mouse event to the canvas, like the browser would (image pixels)."""
-    user.find(marker="fp-canvas").trigger(
-        "mouse",
-        {
-            "mouse_event_type": event_type,
-            "image_x": px,
-            "image_y": py,
-            "button": 0,
-            "buttons": buttons,
-        },
-    )
 
 
 def canvas_click_world(user: User, page: ProjectPage, x: float, y: float) -> None:
@@ -85,15 +37,10 @@ def canvas_click_world(user: User, page: ProjectPage, x: float, y: float) -> Non
 
 
 @pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-@pytest.fixture
 async def page(tmp_path: Path) -> AsyncGenerator[tuple[ProjectPage, User]]:
     presets = tmp_path / "presets"
     presets.mkdir()
-    _write_seed_model(presets)
+    write_seed_model(presets)
     project_page = ProjectPage(presets)
     async with user_simulation(root=project_page.build) as user:
         yield project_page, user

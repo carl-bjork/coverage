@@ -12,7 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from helpers import snapshot_tree
 
+import coverage_app.records as records_module
 from coverage_app.jsonval import FormatError, load_json_file
 from coverage_app.models import PresetLibrary, load_preset_library, model_from_dict
 from coverage_app.project import (
@@ -26,7 +28,7 @@ from coverage_app.project import (
     save_project,
 )
 from coverage_app.records import (
-    HEADLINE_METRIC_KEYS,
+    CATALOG_METRIC_KEYS,
     RESULTS_DIR_NAME,
     list_run_records,
     results_dir,
@@ -66,10 +68,6 @@ def saved(tmp_path: Path, library: PresetLibrary) -> tuple[Project, Path, Result
     return project, path, result
 
 
-def _snapshot_tree(root: Path) -> list[str]:
-    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
-
-
 # ---------------------------------------------------------------------------
 # write_run_record: artifacts
 # ---------------------------------------------------------------------------
@@ -84,10 +82,36 @@ def test_write_run_record_creates_all_artifacts(
     run_dir = results_dir(path) / record.dir_name
     assert run_dir.is_dir()
     assert results_dir(path) == path.parent / RESULTS_DIR_NAME / "hall"
-    for name in ("inputs.json", "metrics.json", "coverage.csv", "coverage.png"):
+    for name in ("inputs.json", "metrics.json", "metrics.csv", "coverage.csv", "coverage.png"):
         assert (run_dir / name).is_file(), f"missing artifact {name}"
     # a real PNG (magic bytes), rendered server-side via matplotlib
     assert (run_dir / "coverage.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_failed_artifact_write_leaves_no_partial_run_directory(
+    saved: tuple[Project, Path, Result],
+    library: PresetLibrary,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review fix: a failed artifact write must not orphan a partial run directory.
+
+    The index is written after the artifacts and stays clean; the disk must
+    stay clean too. Simulated by making the PNG writer (the last artifact)
+    fail after the earlier artifacts were already written.
+    """
+    project, path, result = saved
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise FormatError("simulated PNG write failure")
+
+    monkeypatch.setattr(records_module, "_write_coverage_png", boom)
+    with pytest.raises(FormatError, match="simulated PNG write failure"):
+        write_run_record(project, project.variants[0], result, path, library)
+
+    out_root = results_dir(path)
+    assert out_root.is_dir()
+    assert [p for p in out_root.iterdir() if p.is_dir()] == []  # no partial run dir
+    assert list_run_records(path) == []  # index clean (never written)
 
 
 def test_coverage_csv_matches_the_result_map(
@@ -141,6 +165,27 @@ def test_metrics_json_carries_the_full_result(
     assert cap is not None
     assert doc["cap_check"]["limit_db"] == 100.0
     assert doc["cap_check"]["passed"] is cap.passed
+
+
+def test_metrics_csv_carries_the_full_metric_set(
+    saved: tuple[Project, Path, Result], library: PresetLibrary
+) -> None:
+    """User ruling (spec-09 amendment): metrics as JSON *and* CSV — metrics.csv
+    holds every Metric of the Result as metric,value rows ("n/a" for None)."""
+    project, path, result = saved
+    record = write_run_record(project, project.variants[0], result, path, library)
+    csv_path = results_dir(path) / record.dir_name / "metrics.csv"
+
+    with csv_path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["metric", "value"]
+    written = {row[0]: row[1] for row in rows[1:]}
+    assert set(written) == set(result.metrics)
+    for key, value in result.metrics.items():
+        if value is None:
+            assert written[key] == "n/a"
+        else:
+            assert float(written[key]) == pytest.approx(value)
 
 
 def test_inputs_snapshot_contents(
@@ -221,10 +266,10 @@ def test_list_run_records_returns_written_records_oldest_first(
     assert records[1].summation == result.summation
     assert records[1].drive_power_w == pytest.approx(result.drive_power_w)
     assert records[1].target_spl_db == pytest.approx(result.target_spl_db)
-    # headline Metrics for list display
-    assert set(records[0].metrics) == set(HEADLINE_METRIC_KEYS)
-    assert records[0].metrics["min_db"] == pytest.approx(result.metrics["min_db"])
-    assert records[0].metrics["coverage_pct"] == pytest.approx(result.metrics["coverage_pct"])
+    # the catalog Metrics carried in the index entry for list display
+    assert set(records[0].metrics) == set(CATALOG_METRIC_KEYS)
+    assert records[0].metrics["avg_db"] == pytest.approx(result.metrics["avg_db"])
+    assert records[0].metrics["std_db"] == pytest.approx(result.metrics["std_db"])
 
 
 def test_same_timestamp_collision_gets_a_suffix(
@@ -303,10 +348,10 @@ def test_list_run_records_rejects_an_unknown_format_version(
 def test_run_variant_writes_nothing_to_disk(tmp_path: Path, library: PresetLibrary) -> None:
     """Automatic re-simulations stay ephemeral: a Run touches no disk (ticket 06)."""
     project = _project()
-    before = _snapshot_tree(tmp_path)
+    before = snapshot_tree(tmp_path)
     run_variant(project, project.variants[0], library)
     run_variant(project, project.variants[0], library)
-    assert _snapshot_tree(tmp_path) == before
+    assert snapshot_tree(tmp_path) == before
 
 
 def test_write_run_record_is_the_only_disk_writer(
@@ -315,7 +360,7 @@ def test_write_run_record_is_the_only_disk_writer(
     """After write_run_record, exactly the expected tree exists — nothing else."""
     project, path, result = saved
     write_run_record(project, project.variants[0], result, path, library)
-    tree = _snapshot_tree(tmp_path)
+    tree = snapshot_tree(tmp_path)
     assert tree == sorted(
         [
             "hall.json",

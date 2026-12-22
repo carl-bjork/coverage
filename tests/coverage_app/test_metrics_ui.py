@@ -14,16 +14,17 @@ from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 
 import pytest
-from nicegui.testing.user import User
-from nicegui.testing.user_simulation import user_simulation
-from test_run_ui import (
-    _write_seed_model,
+from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
+    anyio_backend,
     find_one,
     open_new_project_with_source,
     select_option,
     set_value,
     wait_until,
+    write_seed_model,
 )
+from nicegui.testing.user import User
+from nicegui.testing.user_simulation import user_simulation
 
 from coverage_app.main import ProjectPage
 
@@ -40,15 +41,10 @@ AUDIENCE_METRIC_KEYS = (
 
 
 @pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-@pytest.fixture
 async def page(tmp_path: Path) -> AsyncGenerator[tuple[ProjectPage, User]]:
     presets = tmp_path / "presets"
     presets.mkdir()
-    _write_seed_model(presets)
+    write_seed_model(presets)
     project_page = ProjectPage(presets)
     async with user_simulation(root=project_page.build) as user:
         yield project_page, user
