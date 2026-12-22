@@ -12,3 +12,7 @@ Decision source: wayfinder tickets ["Catalog the free-field decision metrics"](.
 - [ ] Per-band metrics reported; headroom shown as n/a
 - [ ] Summation policy follows source type and frequency
 - [ ] Per-band Receiver SPL with limit checks
+
+---
+
+**Notes from ticket 05 (parent-recorded):** weighting (A/C/none) is a physical no-op in broadband mode (`engine.weighting_db()` returns 0 dB without a band) — ticket 05 verified pass-through only. This ticket is where weighting starts affecting values: add value-difference tests asserting A/C/none produce different per-band SPL/metrics, completing the "metrics follow weighting" criterion from ticket 05.
