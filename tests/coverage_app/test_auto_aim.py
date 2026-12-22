@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 import engine
+from coverage_app.editor import FloorPlanEditor
 from coverage_app.models import PresetLibrary, default_model
 from coverage_app.project import (
     Aim,
@@ -65,14 +66,17 @@ def _direct_sweep(
     """Replicate the adapter's engine inputs and call engine.auto_aim_sweep directly.
 
     Indoor-Venue window (new_project() is indoor); returns the target's solved
-    pitch (speakers[0], target-first ordering) and the mutated speaker dicts.
-    The engine itself is the source of truth for the composition.
+    pitch (source_dicts[0], target-first ordering) and the mutated engine
+    input dicts. The engine itself is the source of truth for the composition.
     """
     variant = project.variants[0]
     settings = variant.settings
     venue = project.venue
     ordered = [target] + [s for s in variant.sources if s is not target]
-    speakers: list[dict[str, Any]] = [
+    # named source_dicts per GLOSSARY.md (same precedent as run.py): the
+    # engine's input dicts keep their pre-glossary names under the engine.py
+    # exception; they are passed positionally, as the engine API expects
+    source_dicts: list[dict[str, Any]] = [
         {
             "name": s.name,
             "position": [s.position.x, s.position.y, s.position.z],
@@ -90,7 +94,7 @@ def _direct_sweep(
     ys = ys + y0
     mask = audience_polygon_mask(xs, ys, project.audience.polygon)
     engine.auto_aim_sweep(
-        speakers,
+        source_dicts,
         presets,
         xs,
         ys,
@@ -109,7 +113,7 @@ def _direct_sweep(
         air_db_per_m=settings.air_absorption_db_per_m,
         summation="incoherent",
     )
-    return float(speakers[0]["pitch_deg"]), speakers
+    return float(source_dicts[0]["pitch_deg"]), source_dicts
 
 
 # ---------------------------------------------------------------------------
@@ -204,8 +208,8 @@ def test_sweep_composition_mirrors_run_inputs(
     auto_aim_source(project, variant, library, source)
 
     args, kwargs = captured["args"], captured["kwargs"]
-    speakers, presets, xs, ys, listener_z, amp_power_w, freq_hz, weighting, target_db = args[:9]
-    assert [s["name"] for s in speakers] == ["S1", "S2"]  # target FIRST
+    source_dicts, presets, xs, ys, listener_z, amp_power_w, freq_hz, weighting, target_db = args[:9]
+    assert [s["name"] for s in source_dicts] == ["S1", "S2"]  # target FIRST
     assert len(presets) == 2
     assert listener_z == pytest.approx(project.venue.ear_height_m)
     assert amp_power_w == pytest.approx(settings.power_w)
@@ -377,3 +381,22 @@ def test_auto_aim_refuses_unknown_model(library: PresetLibrary) -> None:
 
     with pytest.raises(RunError, match="unknown Model"):
         auto_aim_source(project, project.variants[0], library, source)
+
+
+# ---------------------------------------------------------------------------
+# Editor row edits (review fix: explicit field handling)
+# ---------------------------------------------------------------------------
+
+
+def test_editor_row_change_rejects_unknown_field() -> None:
+    """Review fix: _on_row_change must not silently write pitch (or any Aim
+    component) for an unrecognized field string — it raises ValueError and
+    writes nothing (judgment call: fail fast on internal misuse)."""
+    editor = FloorPlanEditor(PresetLibrary({}), on_commit=lambda: None, on_auto_aim=lambda s: None)
+    source = Source(name="S1", model="TestBox", position=Position(0.0, 0.0, 6.0), aim=Aim(0.0, 0.0))
+
+    with pytest.raises(ValueError, match="unknown Source row field"):
+        editor._on_row_change(source, "bogus", 1.0)  # pylint: disable=protected-access
+
+    assert source.aim.pitch_deg == pytest.approx(0.0)  # nothing written
+    assert source.aim.yaw_deg == pytest.approx(0.0)

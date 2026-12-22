@@ -672,30 +672,39 @@ class ProjectPage:
         self._refresh_forms()
         return self._auto_resim()
 
-    def _on_editor_auto_aim(self, source: Source) -> None:
+    async def _on_editor_auto_aim(self, source: Source) -> None:
         """Editor Auto-aim button (ticket 09): the explicit, user-invoked solve.
 
-        Composes engine.auto_aim_sweep through the Run adapter (same inputs a
-        Run builds) and writes the solved pitch into the Source's Aim. Runs
-        never re-solve — this action is the only writer of solved Aim, so
-        manual aim edits are never overwritten (spec ticket 12). The editor
-        commits afterwards (forms refresh + automatic re-Run), so the new Aim
-        shows in the form/rows and the fresh Result reflects it.
+        Flashes the Run-card status label and yields to the event loop once
+        so it renders, then solves synchronously through the Run adapter —
+        the same execution model as a Run (spec ticket 12 items 1+6). On
+        success: notify the solved pitch, then commit the editor (canvas/rows
+        refresh) and re-run through on_commit, so the new Aim shows in the
+        form/rows and the fresh Result reflects it. On failure: notify and
+        re-render the Run card — the previous Result is left untouched (no
+        commit, no re-Run of unchanged inputs; spec ticket 12 item 8). Runs
+        never re-solve — this action is the only writer of solved Aim.
         """
         project = self._project
         variant = self._canvas_variant
         if project is None or variant is None:
             return
+        self._set_run_status("Auto-aiming…")
+        await asyncio.sleep(0)  # let the label render before the blocking compute
         try:
             auto_aim_source(project, variant, self._library, source)
         except RunError as e:
             ui.notify(f"Auto-aim failed: {e}", type="negative")
+            self._render_run()  # restore the status label; the Result is untouched
             return
         ui.notify(
             f"Auto-aim solved {source.name!r}: pitch {source.aim.pitch_deg:g}° "
             f"(yaw {source.aim.yaw_deg:g}° unchanged)",
             type="positive",
         )
+        commit = self.floorplan.commit()
+        if commit is not None:
+            await commit
 
     def _auto_resim(self) -> Coroutine[Any, Any, None] | None:
         """The automatic re-Run as a coroutine, returned to the event dispatch.

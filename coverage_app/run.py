@@ -4,8 +4,8 @@ The engine's run()/run_bands() are CLI-oriented: they validate a config dict,
 write maps/CSVs/PNGs to an outdir and print summaries. For in-process app use
 this module composes the engine's lower-level importable functions instead
 (build_grid, speaker_maps, combine_maps, metrics, resolve_summation,
-solve_power_for_avg_db) — all pure numpy, no disk I/O, so automatic
-re-simulations during editing produce ephemeral in-memory Results only
+solve_power_for_avg_db, auto_aim_sweep) — all pure numpy, no disk I/O, so
+automatic re-simulations during editing produce ephemeral in-memory Results only
 (spec ticket 12; persistence is records.py, ticket 06). engine.py itself is
 not modified.
 
@@ -171,7 +171,7 @@ class Result:
 
 
 def model_to_engine_preset(model: Model) -> dict[str, object]:
-    """Map a Model to the engine's speaker preset dict shape (field-by-field copy)."""
+    """Map a Model to the engine's preset dict shape (field-by-field copy)."""
     return {
         "sensitivity_db": model.sensitivity_db,
         "power_w": model.power_w,
@@ -226,7 +226,7 @@ def audience_polygon_mask(xs: np.ndarray, ys: np.ndarray, polygon: list[Point]) 
 
 
 def _point_spl_db(
-    speakers: list[dict[str, Any]],
+    source_dicts: list[dict[str, Any]],
     presets: list[dict[str, Any]],
     x: float,
     y: float,
@@ -247,7 +247,7 @@ def _point_spl_db(
     window.
     """
     maps = engine.speaker_maps(
-        speakers,
+        source_dicts,
         presets,
         np.array([x]),
         np.array([y]),
@@ -346,25 +346,52 @@ def _check_sources_in_window(
             )
 
 
-def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> Result:
-    """Execute one broadband Run of a Variant, in process, writing nothing to disk.
+@dataclass
+class EngineInputs:
+    """The engine-level inputs shared by a Run and the auto-aim solve.
 
-    Composes the engine's lower-level functions (no run()/run_bands(), no
-    outdir). Raises RunError when the Run cannot execute; engine.ConfigError
-    is re-raised as RunError so the page has a single exception type.
+    Built once per call by _build_engine_inputs() so run_variant() and
+    auto_aim_source() compose the engine identically and cannot drift
+    apart. ``source_dicts`` and ``presets`` are parallel lists in Variant
+    Source order (auto_aim_source() reorders them target-first, see there).
     """
-    _validate_run_inputs(project, variant)
+
+    source_dicts: list[dict[str, Any]]  # one engine input dict per Source
+    presets: list[dict[str, Any]]  # engine preset dicts, parallel to source_dicts
+    xs: np.ndarray  # Run grid x coordinates (m), world coordinates
+    ys: np.ndarray  # Run grid y coordinates (m), world coordinates
+    mask: np.ndarray  # Audience polygon mask over the grid
+    summation: str  # resolved summation policy
+
+
+def _build_engine_inputs(
+    project: Project, variant: Variant, library: PresetLibrary
+) -> EngineInputs:
+    """Map the Project schema onto the engine's input dicts and arrays.
+
+    Shared by run_variant() (ticket 04) and auto_aim_source() (ticket 09):
+    the Source -> engine dict mapping, the Run window/grid, the indoor
+    window check, the resolved summation and the Audience mask are built
+    exactly once here so the two call sites cannot drift apart. Raises
+    RunError on any problem (unknown Model, bad window, empty mask).
+
+    Naming (GLOSSARY.md, same precedent as Result.source_stats): the engine
+    input dicts are named source_dicts — the avoid-list bans "Speaker" in
+    new app code — while the engine functions consuming them keep their
+    pre-glossary names (speaker_maps, per_speaker_stats, auto_aim_sweep)
+    under the engine.py exception (AGENTS.md). The dicts are passed to
+    those functions positionally, exactly as the engine API expects.
+    """
     settings = variant.settings
     venue = project.venue
-
-    speakers = []
-    presets = []
+    source_dicts: list[dict[str, Any]] = []
+    presets: list[dict[str, Any]] = []
     for source in variant.sources:
         try:
             model = library.require(source.model)
         except FormatError as e:
             raise RunError(str(e)) from e
-        speakers.append(
+        source_dicts.append(
             {
                 "name": source.name,
                 "position": [source.position.x, source.position.y, source.position.z],
@@ -378,8 +405,6 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
     xs, ys = engine.build_grid({"length": x1 - x0, "width": y1 - y0}, settings.grid_step_m)
     xs = xs + x0  # shift the origin-framed engine grid into world coordinates
     ys = ys + y0
-
-    # indoor: Sources must lie inside the Venue bounding box (engine room-rect semantics)
     _check_sources_in_window(variant, venue, x0, y0, x1, y1)
 
     try:
@@ -390,6 +415,32 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
     mask = audience_polygon_mask(xs, ys, project.audience.polygon)
     if not mask.any():
         raise RunError("the Audience polygon covers no grid points")
+    return EngineInputs(
+        source_dicts=source_dicts,
+        presets=presets,
+        xs=xs,
+        ys=ys,
+        mask=mask,
+        summation=summation,
+    )
+
+
+def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> Result:
+    """Execute one broadband Run of a Variant, in process, writing nothing to disk.
+
+    Composes the engine's lower-level functions (no run()/run_bands(), no
+    outdir). Raises RunError when the Run cannot execute; engine.ConfigError
+    is re-raised as RunError so the page has a single exception type.
+    """
+    _validate_run_inputs(project, variant)
+    settings = variant.settings
+    venue = project.venue
+    inputs = _build_engine_inputs(project, variant, library)
+    source_dicts = inputs.source_dicts
+    presets = inputs.presets
+    xs, ys = inputs.xs, inputs.ys
+    mask = inputs.mask
+    summation = inputs.summation
 
     listener_z = venue.ear_height_m
     weighting = settings.weighting
@@ -398,7 +449,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         # one exact solve at the stored Aim (Runs never auto-aim, so no
         # provisional solve is needed — see module docstring)
         drive_power_w = engine.solve_power_for_avg_db(
-            speakers,
+            source_dicts,
             presets,
             xs,
             ys,
@@ -414,7 +465,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         drive_power_w = settings.power_w
 
     maps = engine.speaker_maps(
-        speakers,
+        source_dicts,
         presets,
         xs,
         ys,
@@ -435,7 +486,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         (target - metrics["min_db"]) / 10.0
     )
     rated = engine.rated_power_metrics(
-        speakers,
+        source_dicts,
         presets,
         xs,
         ys,
@@ -460,7 +511,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
     # mirrors engine.run()'s stats composition; engine function name kept as
     # the reference (engine.py exception), app-side name is source_stats
     source_stats = engine.per_speaker_stats(
-        speakers,
+        source_dicts,
         presets,
         engine.maps_to_db(maps, summation),
         xs,
@@ -473,7 +524,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
     receivers = []
     for receiver in project.receivers:
         spl_db = _point_spl_db(
-            speakers,
+            source_dicts,
             presets,
             receiver.x,
             receiver.y,
@@ -515,21 +566,22 @@ def auto_aim_source(
 ) -> None:
     """Explicit auto-aim action (ticket 09): solve one point Source's Aim pitch.
 
-    Composes engine.auto_aim_sweep from the same inputs run_variant() builds
-    (Run window/grid, Audience mask, resolved Models, Variant settings) —
-    engine.py is not modified. The engine sweep solves PITCH only (greedy
-    per-speaker sweep maximizing Audience coverage >= target; yaw stays as
-    stored) and mutates the pitch_deg of the speaker dicts it is given, so
-    they are copies here: only the target Source's solved pitch is written
-    back into the Project. Every other Source keeps its stored Aim, and Runs
-    never re-solve — manual aim edits are never overwritten (spec ticket 12).
+    Composes engine.auto_aim_sweep from the same engine inputs run_variant()
+    builds (_build_engine_inputs: Run window/grid, Audience mask, resolved
+    Models, Variant settings) — engine.py is not modified. The engine sweep
+    solves PITCH only (greedy per-Source sweep maximizing Audience coverage
+    >= target; yaw stays as stored) and mutates the pitch_deg of the input
+    dicts it is given, so they are copies here: only the target Source's
+    solved pitch is written back into the Project. Every other Source keeps
+    its stored Aim, and Runs never re-solve — manual aim edits are never
+    overwritten (spec ticket 12).
 
     Judgment calls (flagged for review):
     - Coverage objective: the sweep maximizes coverage of the TOTAL map, so
       all of the Variant's Sources are passed with the target FIRST — the
-      engine solves speakers in list order, so the target is solved against
-      the other Sources at their stored Aim. The remaining speakers are
-      swept too (on copies) but their solved pitches are discarded.
+      engine solves the input dicts in list order, so the target is solved
+      against the other Sources at their stored Aim. The remaining dicts
+      are swept too (on copies) but their solved pitches are discarded.
     - Drive power during the sweep is the Variant's power_w, NOT the
       calibration solve (calibrate_avg_db): calibration is a separate
       concern and a Run re-solves power at the final Aim anyway.
@@ -550,47 +602,23 @@ def auto_aim_source(
         raise RunError(f"Source {source.name!r} is not part of Variant {variant.name!r}")
     settings = variant.settings
     venue = project.venue
+    inputs = _build_engine_inputs(project, variant, library)
 
-    # engine speaker dicts, target FIRST (see docstring); copies — the engine
-    # mutates pitch_deg in place and only the target's solved pitch is read back
-    ordered = [source] + [s for s in variant.sources if s is not source]
-    speakers: list[dict[str, Any]] = []
-    presets: list[dict[str, Any]] = []
-    for item in ordered:
-        try:
-            model = library.require(item.model)
-        except FormatError as e:
-            raise RunError(str(e)) from e
-        speakers.append(
-            {
-                "name": item.name,
-                "position": [item.position.x, item.position.y, item.position.z],
-                "yaw_deg": item.aim.yaw_deg,
-                "pitch_deg": item.aim.pitch_deg,
-            }
-        )
-        presets.append(model_to_engine_preset(model))
-
-    x0, y0, x1, y1 = _run_window(project, variant)
-    xs, ys = engine.build_grid({"length": x1 - x0, "width": y1 - y0}, settings.grid_step_m)
-    xs = xs + x0  # shift the origin-framed engine grid into world coordinates
-    ys = ys + y0
-    _check_sources_in_window(variant, venue, x0, y0, x1, y1)
-
-    try:
-        summation = engine.resolve_summation({"summation": settings.summation}, None)
-    except engine.ConfigError as e:
-        raise RunError(str(e)) from e
-
-    mask = audience_polygon_mask(xs, ys, project.audience.polygon)
-    if not mask.any():
-        raise RunError("the Audience polygon covers no grid points")
+    # target FIRST (see docstring): the engine solves the input dicts in
+    # list order, so the target is solved against the others at their
+    # stored Aim. The dicts are copies — the engine mutates pitch_deg in
+    # place and only the target's solved pitch is read back.
+    index = next(i for i, s in enumerate(variant.sources) if s is source)
+    source_dicts = inputs.source_dicts
+    presets = inputs.presets
+    source_dicts.insert(0, source_dicts.pop(index))
+    presets.insert(0, presets.pop(index))
 
     engine.auto_aim_sweep(
-        speakers,
+        source_dicts,
         presets,
-        xs,
-        ys,
+        inputs.xs,
+        inputs.ys,
         venue.ear_height_m,
         settings.power_w,
         None,  # broadband (freq_hz); band sweeps are refused above (ticket 10)
@@ -602,9 +630,9 @@ def auto_aim_source(
             "pitch_step_deg": settings.auto_aim.pitch_step_deg,
         },
         quiet=True,  # app code never prints (AGENTS.md logging standard)
-        mask=mask,
+        mask=inputs.mask,
         air_db_per_m=settings.air_absorption_db_per_m,
-        summation=summation,
+        summation=inputs.summation,
     )
     # the engine solved the target first (list order); write back ONLY its pitch
-    source.aim.pitch_deg = float(speakers[0]["pitch_deg"])
+    source.aim.pitch_deg = float(source_dicts[0]["pitch_deg"])

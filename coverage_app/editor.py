@@ -28,9 +28,12 @@ against the real Project schema):
   body moves the Source, dragging the aim tip rotates its Aim (yaw); numbers
   in the rows follow live during the drag; mouseup commits the edit.
 - Auto-aim (ticket 09): each Source row carries an Auto-aim button — an
-  explicit, user-invoked action that solves the Source's Aim pitch through
-  the Run adapter (the page's on_auto_aim callback) and writes it into the
-  Source. Runs never re-solve; the solve happens only on this button.
+  explicit, user-invoked action delegated to the page's on_auto_aim handler,
+  which solves the Source's Aim pitch through the Run adapter (with the
+  spec-12 status flash) and writes it into the Source. Only on success does
+  the page commit this editor (commit()) and re-run; on failure it notifies
+  and leaves the previous Result untouched. Runs never re-solve; the solve
+  happens only on this button.
 - Draw modes: each canvas click appends a vertex; Close polygon (>= 3 points)
   replaces the Venue respectively Audience polygon. The canvas transform is
   frozen while drawing so the ground plane does not shift under the cursor.
@@ -639,18 +642,27 @@ class FloorPlanEditor:
             source.position.y = float(value)
         elif field == "yaw":
             source.aim.yaw_deg = float(value)
-        else:  # pitch
+        elif field == "pitch":
             source.aim.pitch_deg = float(value)
+        else:
+            # fail fast on internal misuse (judgment call, flagged in review):
+            # an unrecognized field must never silently write some Aim component
+            raise ValueError(f"unknown Source row field {field!r}")
         self._selected = source
         return self._commit()
 
     def _auto_aim(self, source: Source) -> Any:
-        """Auto-aim button (ticket 09): the page solves the Source's Aim pitch
-        through the Run adapter (on_auto_aim) and writes it into the Source;
-        then commit — canvas/rows refresh, forms refresh, automatic re-Run.
-        Runs never re-solve; this explicit action is the only solve trigger."""
-        self._on_auto_aim(source)
-        return self._commit()
+        """Auto-aim button (ticket 09): delegate to the page's on_auto_aim
+        handler and propagate its awaitable to the event dispatch.
+
+        The page solves the Aim pitch through the Run adapter (with the
+        spec-12 status flash) and — ONLY on success — commits this editor
+        (canvas/rows refresh via commit()) and re-runs through on_commit.
+        On failure it notifies and leaves the previous Result untouched:
+        no commit, no re-Run of unchanged inputs (spec ticket 12 item 8).
+        Runs never re-solve; this explicit action is the only solve trigger.
+        """
+        return self._on_auto_aim(source)
 
     @staticmethod
     def _next_source_name(variant: Variant) -> str:
@@ -674,6 +686,14 @@ class FloorPlanEditor:
         self._sync_row_values()
         self._sync_row_styles()
         return self._on_commit()
+
+    def commit(self) -> Any:
+        """Public discrete commit, used by the page after a successful auto-aim
+        solve (ticket 09): refresh canvas + rows, then invoke on_commit (the
+        page refreshes its forms and re-runs). Returns on_commit's result
+        unchanged — an awaitable the caller may await, exactly like the
+        internal edit paths (see _commit)."""
+        return self._commit()
 
     def _sync_row_values(self) -> None:
         """Push model values into the row widgets (canvas -> rows direction)."""

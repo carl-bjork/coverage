@@ -24,6 +24,7 @@ from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
 from nicegui.testing.user import User
 from nicegui.testing.user_simulation import user_simulation
 
+import coverage_app.main as main_module
 import engine
 from coverage_app.main import ProjectPage
 from coverage_app.project import load_project
@@ -211,10 +212,11 @@ async def test_manual_aim_edit_after_auto_aim_is_never_overwritten(
 @pytest.mark.anyio
 @pytest.mark.integration
 async def test_auto_aim_failure_notifies_and_keeps_aim(
-    page: tuple[ProjectPage, User],
+    page: tuple[ProjectPage, User], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Variant that cannot Run (band sweeps, ticket 10) refuses auto-aim with
-    a notification and leaves the Aim unchanged."""
+    """A refused solve notifies and leaves everything untouched (review fix,
+    spec ticket 12 item 8): no editor commit, no automatic re-Run of
+    unchanged inputs, previous Result kept (identity unchanged)."""
     project_page, user = page
     await open_new_project_with_source(user, project_page)
     source = _first_source(project_page)
@@ -222,9 +224,54 @@ async def test_auto_aim_failure_notifies_and_keeps_aim(
 
     set_value(user.find("Frequency bands"), "63, 125")
     await wait_until(lambda: any("Run failed" in m for m in user.notify.messages))
+    result_before = project_page.result
+    assert result_before is not None
+
+    # count Run executions from here on: a failed auto-aim must not re-run
+    runs = 0
+    real_run_variant = main_module.run_variant
+
+    def counting_run_variant(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal runs
+        runs += 1
+        return real_run_variant(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "run_variant", counting_run_variant)
 
     user.find(marker="fp-auto-aim-0").click()
 
     await wait_until(lambda: any("Auto-aim failed" in m for m in user.notify.messages))
     assert any("band sweeps" in m for m in user.notify.messages)
     assert source.aim.pitch_deg == pytest.approx(pitch_before)
+    # no commit, no re-Run of unchanged inputs: the previous Result is kept
+    assert runs == 0
+    assert project_page.result is result_before
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_auto_aim_flashes_status_before_the_solve(
+    page: tuple[ProjectPage, User], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec ticket 12 item 6: the status label reads "Auto-aiming…" (and has
+    yielded once so it renders) before the blocking solve starts — the same
+    flash mechanism as a Run."""
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)
+    source = _first_source(project_page)
+    await _aim_at_audience_centre(user, project_page)
+
+    seen: dict[str, str] = {}
+    real_auto_aim_source = main_module.auto_aim_source
+
+    def spy(project, variant, library, src):  # type: ignore[no-untyped-def]
+        # the status label must already read "Auto-aiming…" when the solve starts
+        seen["status"] = project_page._run_status.text  # pylint: disable=protected-access
+        return real_auto_aim_source(project, variant, library, src)
+
+    monkeypatch.setattr(main_module, "auto_aim_source", spy)
+    user.find(marker="fp-auto-aim-0").click()
+
+    await wait_until(lambda: "status" in seen)
+    assert seen["status"] == "Auto-aiming…"
+    await wait_until(lambda: source.aim.pitch_deg != 0.0)
