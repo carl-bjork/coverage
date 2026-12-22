@@ -1,0 +1,384 @@
+"""Run records: persisted Results in results/ next to the Project file (ticket 06).
+
+The Simulate button executes a fresh Run and writes a run record; automatic
+re-simulations during editing stay ephemeral (in-memory only, spec ticket 12)
+and never reach this module. Each run record is a timestamped subdirectory
+holding the artifacts of one persisted Result:
+
+    results/<project-file-stem>/<YYYYMMDD-HHMMSS>-<variant-slug>/
+        inputs.json    what was run (inputs snapshot, see below)
+        metrics.json   the Result's Metrics, Receiver checks, cap check
+        coverage.csv   the coverage map, one row per grid point
+        coverage.png   the coverage map, rendered server-side via matplotlib
+    results/<project-file-stem>/index.json
+                       the lightweight run-record list the UI displays
+
+Judgment calls (flagged for review):
+
+- **Metadata list location (spec 09 vs ticket 06).** Spec ticket 09 says "a
+  run record in the Project file noting what was run", while ticket 06 puts
+  records in results/ and has the UI list them. This module follows ticket 06:
+  the list lives in results/ as index.json, NOT in the Project file — spec 09's
+  own structure decision says "the Project file stores inputs only", and
+  rewriting the Project file on every Simulate would entangle run records with
+  unsaved edits and save-time validation. The "noting what was run" half is
+  satisfied by inputs.json inside each run directory.
+- **Per-Project subdirectory.** results/ sits next to the Project file, but
+  the run records live one level down in a subdirectory named after the
+  Project file's stem, so two Project files sharing one directory never mix
+  their records (the UI lists *the Project's* saved run records).
+- **Inputs snapshot.** inputs.json embeds the full Project document (the
+  canonical project_to_dict serialization), the resolved Run parameters
+  (summation, drive power actually used, target SPL) and the referenced Models
+  (model_to_dict each) — so a run record alone reproduces its Run exactly,
+  independent of later preset-library edits (spec ticket 09 determinism:
+  Project file + preset library together reproduce any Run).
+- **Writers.** The PNG reuses engine.write_png read-only (identical rendering
+  to the CLI, matplotlib Agg server-side, no engine changes). The CSV is
+  written here instead of reusing engine.write_csvs: that writer needs
+  per-Source maps, which the ephemeral Result deliberately does not retain
+  (recomputing them would duplicate the Run's compute), and the ticket
+  specifies metrics as JSON — the engine's summary.csv would duplicate
+  metrics.json.
+- **Index consistency.** index.json is written after the artifacts; listing
+  skips entries whose run directory was deleted manually, so manual cleanup
+  never breaks the UI list.
+
+Vocabulary per GLOSSARY.md: Project, Variant, Source, Model, Run, Result,
+Metric.
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+import engine
+
+from .jsonval import (
+    FormatError,
+    check_format_version,
+    load_json_file,
+    optional_number,
+    require_dict,
+    require_key,
+    require_list,
+    require_number,
+    require_str,
+    save_json_file,
+)
+from .models import PresetLibrary, model_to_dict
+from .project import Project, Variant, project_to_dict
+from .run import Result, audience_polygon_mask
+
+FORMAT_VERSION = 1
+
+RESULTS_DIR_NAME = "results"
+INDEX_FILE_NAME = "index.json"
+
+HEADLINE_METRIC_KEYS = ("min_db", "avg_db", "max_db", "uniformity_db", "coverage_pct")
+"""The Metrics carried in the index entry for list display (full set in metrics.json)."""
+
+
+@dataclass
+class RunRecord:
+    """Lightweight metadata of one persisted Run — one entry of results/index.json.
+
+    The artifacts (inputs snapshot, maps, full Metrics) live in the run
+    directory ``dir_name``; this dataclass is what the UI lists.
+    """
+
+    dir_name: str
+    timestamp: str  # ISO 8601, UTC
+    variant_name: str
+    summation: str
+    drive_power_w: float  # per-Source drive power actually used (after calibration)
+    target_spl_db: float
+    metrics: dict[str, Any]  # headline Metrics (HEADLINE_METRIC_KEYS), values may be None
+
+
+def results_dir(project_path: Path) -> Path:
+    """The directory holding the Project's run records: results/<project-stem>/."""
+    return project_path.parent / RESULTS_DIR_NAME / project_path.stem
+
+
+# ---------------------------------------------------------------------------
+# Writing a run record
+# ---------------------------------------------------------------------------
+
+
+def _variant_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return slug or "variant"
+
+
+def _run_dir_name(timestamp: datetime, variant_name: str, taken: set[str]) -> str:
+    """Timestamped run-directory name; -2, -3, ... suffixes on collision."""
+    base = f"{timestamp:%Y%m%d-%H%M%S}-{_variant_slug(variant_name)}"
+    name = base
+    suffix = 2
+    while name in taken:
+        name = f"{base}-{suffix}"
+        suffix += 1
+    return name
+
+
+def _jsonable(value: Any) -> Any:
+    """Recursively convert numpy scalars/arrays to plain JSON types."""
+    if isinstance(value, dict):
+        return {key: _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return [_jsonable(item) for item in value.tolist()]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _inputs_snapshot(
+    project: Project, variant: Variant, result: Result, library: PresetLibrary
+) -> dict[str, Any]:
+    """What was run: the full Project document, the resolved Run parameters, the Models.
+
+    Self-describing per spec ticket 09: loading the embedded Project document
+    and Models and re-running the named Variant reproduces the Run exactly.
+    """
+    models = {}
+    for source in variant.sources:
+        if source.model not in models:
+            models[source.model] = model_to_dict(library.require(source.model))
+    return {
+        "format_version": FORMAT_VERSION,
+        "variant": variant.name,
+        "run": {
+            "summation": result.summation,
+            "drive_power_w": result.drive_power_w,
+            "target_spl_db": result.target_spl_db,
+        },
+        "project": project_to_dict(project),
+        "models": models,
+    }
+
+
+def _metrics_document(variant: Variant, result: Result) -> dict[str, Any]:
+    """The Result's Metrics as JSON: Audience metrics, per-Source stats, Receiver checks."""
+
+    def limit_dict(limit: Any) -> dict[str, Any] | None:
+        if limit is None:
+            return None
+        return {
+            "limit_db": limit.limit_db,
+            "value_db": limit.value_db,
+            "margin_db": limit.margin_db,
+            "passed": limit.passed,
+        }
+
+    return {
+        "format_version": FORMAT_VERSION,
+        "variant": variant.name,
+        "metrics": _jsonable(result.metrics),
+        "source_stats": _jsonable(result.source_stats),
+        "receivers": [
+            {
+                "name": receiver.name,
+                "x": receiver.x,
+                "y": receiver.y,
+                "spl_db": receiver.spl_db,
+                "limit": limit_dict(receiver.limit),
+            }
+            for receiver in result.receivers
+        ],
+        "cap_check": limit_dict(result.cap_check),
+    }
+
+
+def _write_coverage_csv(path: Path, result: Result) -> None:
+    """The coverage map as CSV: one row per grid point (engine-style formatting)."""
+    try:
+        with path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["x_m", "y_m", "spl_db"])
+            for j, y in enumerate(result.ys):
+                for i, x in enumerate(result.xs):
+                    writer.writerow([f"{x:.2f}", f"{y:.2f}", f"{result.spl_db[j, i]:.2f}"])
+    except OSError as e:
+        raise FormatError(f"{path}: cannot write file: {e}") from e
+
+
+def _write_coverage_png(path: Path, project: Project, variant: Variant, result: Result) -> None:
+    """The coverage map as PNG, via the engine's writer (read-only reuse).
+
+    engine.write_png renders server-side with matplotlib's Agg backend and
+    produces byte-comparable output to the CLI's PNG export; the Audience mask
+    is recomputed here because the ephemeral Result does not retain it.
+    """
+    speakers = [
+        {"name": source.name, "position": [source.position.x, source.position.y, source.position.z]}
+        for source in variant.sources
+    ]
+    settings = variant.settings
+    mask = audience_polygon_mask(result.xs, result.ys, project.audience.polygon)
+    try:
+        engine.write_png(
+            result.spl_db,
+            speakers,
+            result.xs,
+            result.ys,
+            {"listener_height": project.venue.ear_height_m},
+            result.target_spl_db,
+            path,
+            color_range=(settings.color_range_min_db, settings.color_range_max_db),
+            title=(
+                f"{variant.name} — coverage at {project.venue.ear_height_m:g} m ear height, "
+                f"target {result.target_spl_db:g} dB"
+            ),
+            mask=mask,
+        )
+    except OSError as e:
+        raise FormatError(f"{path}: cannot write file: {e}") from e
+
+
+def write_run_record(
+    project: Project,
+    variant: Variant,
+    result: Result,
+    project_path: Path,
+    library: PresetLibrary,
+    *,
+    now: datetime | None = None,
+) -> RunRecord:
+    """Persist an already-computed Result as a run record next to the Project file.
+
+    Writes the run directory (inputs.json, metrics.json, coverage.csv,
+    coverage.png) and appends the record's metadata to index.json. ``now``
+    injects the timestamp (tests); default is the current UTC time. Raises
+    FormatError on any read/write/validation problem.
+    """
+    timestamp = now if now is not None else datetime.now(UTC)
+    out_root = results_dir(project_path)
+    index = _load_index(out_root)
+    taken = {entry["dir"] for entry in index["runs"]}
+    if out_root.is_dir():
+        taken |= {p.name for p in out_root.iterdir() if p.is_dir()}
+    dir_name = _run_dir_name(timestamp, variant.name, taken)
+    run_dir = out_root / dir_name
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    except OSError as e:
+        raise FormatError(f"{run_dir}: cannot create run record directory: {e}") from e
+
+    save_json_file(_inputs_snapshot(project, variant, result, library), run_dir / "inputs.json")
+    save_json_file(_metrics_document(variant, result), run_dir / "metrics.json")
+    _write_coverage_csv(run_dir / "coverage.csv", result)
+    _write_coverage_png(run_dir / "coverage.png", project, variant, result)
+
+    record = RunRecord(
+        dir_name=dir_name,
+        timestamp=timestamp.isoformat(),
+        variant_name=variant.name,
+        summation=result.summation,
+        drive_power_w=result.drive_power_w,
+        target_spl_db=result.target_spl_db,
+        metrics=_jsonable({key: result.metrics.get(key) for key in HEADLINE_METRIC_KEYS}),
+    )
+    # index last: a failed artifact write must not leave a dangling index entry
+    index["runs"].append(_record_to_dict(record))
+    save_json_file(index, out_root / INDEX_FILE_NAME)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# The run-record list (index.json)
+# ---------------------------------------------------------------------------
+
+
+def _record_to_dict(record: RunRecord) -> dict[str, Any]:
+    return {
+        "dir": record.dir_name,
+        "timestamp": record.timestamp,
+        "variant": record.variant_name,
+        "summation": record.summation,
+        "drive_power_w": record.drive_power_w,
+        "target_spl_db": record.target_spl_db,
+        "metrics": dict(record.metrics),
+    }
+
+
+def _parse_record(data: Any, source: str, path: str) -> RunRecord:
+    d = require_dict(data, source, path)
+    metrics_data = require_dict(
+        require_key(d, "metrics", source, f"{path}.metrics"), source, f"{path}.metrics"
+    )
+    metrics = {
+        key: optional_number(
+            require_key(metrics_data, key, source, f"{path}.metrics.{key}"),
+            source,
+            f"{path}.metrics.{key}",
+        )
+        for key in HEADLINE_METRIC_KEYS
+    }
+    return RunRecord(
+        dir_name=require_str(require_key(d, "dir", source, f"{path}.dir"), source, f"{path}.dir"),
+        timestamp=require_str(
+            require_key(d, "timestamp", source, f"{path}.timestamp"), source, f"{path}.timestamp"
+        ),
+        variant_name=require_str(
+            require_key(d, "variant", source, f"{path}.variant"), source, f"{path}.variant"
+        ),
+        summation=require_str(
+            require_key(d, "summation", source, f"{path}.summation"), source, f"{path}.summation"
+        ),
+        drive_power_w=require_number(
+            require_key(d, "drive_power_w", source, f"{path}.drive_power_w"),
+            source,
+            f"{path}.drive_power_w",
+        ),
+        target_spl_db=require_number(
+            require_key(d, "target_spl_db", source, f"{path}.target_spl_db"),
+            source,
+            f"{path}.target_spl_db",
+        ),
+        metrics=metrics,
+    )
+
+
+def _load_index(out_root: Path) -> dict[str, Any]:
+    """Read and validate index.json; a missing file means an empty record list."""
+    path = out_root / INDEX_FILE_NAME
+    if not path.exists():
+        return {"format_version": FORMAT_VERSION, "runs": []}
+    data = load_json_file(path)
+    source = str(path)
+    d = require_dict(data, source, "")
+    check_format_version(d, source, FORMAT_VERSION)
+    runs = require_list(require_key(d, "runs", source, "runs"), source, "runs")
+    for i, item in enumerate(runs):
+        _parse_record(item, source, f"runs[{i}]")
+    return d
+
+
+def list_run_records(project_path: Path) -> list[RunRecord]:
+    """The Project's saved run records, oldest first; [] when none exist.
+
+    Entries whose run directory was deleted manually are skipped — the index
+    is authoritative but tolerant of cleanup outside the app. Raises
+    FormatError when index.json exists but is invalid.
+    """
+    out_root = results_dir(project_path)
+    if not (out_root / INDEX_FILE_NAME).exists():
+        return []
+    index = _load_index(out_root)
+    source = str(out_root / INDEX_FILE_NAME)
+    records = []
+    for i, item in enumerate(index["runs"]):
+        record = _parse_record(item, source, f"runs[{i}]")
+        if (out_root / record.dir_name).is_dir():
+            records.append(record)
+    return records

@@ -6,7 +6,8 @@ this module composes the engine's lower-level importable functions instead
 (build_grid, speaker_maps, combine_maps, metrics, resolve_summation,
 solve_power_for_avg_db) — all pure numpy, no disk I/O, so automatic
 re-simulations during editing produce ephemeral in-memory Results only
-(spec ticket 12; persistence is ticket 06). engine.py itself is not modified.
+(spec ticket 12; persistence is records.py, ticket 06). engine.py itself is
+not modified.
 
 Scope (ticket 04): broadband Runs only. A Variant with frequency_bands_hz set
 is refused with a clear error (band sweeps are ticket 10). Runs never re-solve
@@ -135,8 +136,8 @@ class Result:
     """The output of one Run: coverage map + Metric values (GLOSSARY.md).
 
     Ephemeral by construction: produced in memory by run_variant(), written
-    nowhere (persisted run records are ticket 06). ``stale`` is set by the
-    page when a later Run fails — the previous Result is kept but marked
+    nowhere (persisted run records: records.py, ticket 06). ``stale`` is set by
+    the page when a later Run fails — the previous Result is kept but marked
     stale (spec ticket 12).
     """
 

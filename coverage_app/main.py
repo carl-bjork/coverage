@@ -51,6 +51,7 @@ from .project import (
     save_project,
     unresolved_model_names,
 )
+from .records import RunRecord, list_run_records, write_run_record
 from .run import Result, RunError, run_variant
 
 log = logging.getLogger(__name__)
@@ -113,7 +114,8 @@ class ProjectPage:
         self._canvas_variant: Variant | None = None  # the page's single Variant selection
         self._preset_error: str | None = None
         # Run state (ticket 04): one ephemeral in-memory Result for the selected
-        # Variant; persisted run records are ticket 06.
+        # Variant; persisted run records (ticket 06) live in results/ next to
+        # the Project file and are listed in the Run card.
         self._result: Result | None = None
         self._result_variant: Variant | None = None
         self._run_error: str | None = None  # last Run failure message (shown in the status)
@@ -629,10 +631,11 @@ class ProjectPage:
         return self._run_selected_variant()
 
     async def _simulate(self) -> None:
-        """Simulate button: a fresh Run of the selected Variant.
+        """Simulate button: a fresh Run of the selected Variant (spec ticket 12).
 
-        Produces an ephemeral in-memory Result only — writing run records to
-        results/ is ticket 06, not this ticket.
+        When the Project is saved, the Run's record is written to results/
+        next to the Project file (ticket 06); automatic re-simulations stay
+        ephemeral and never write.
         """
         await self._run_selected_variant(manual=True)
 
@@ -669,7 +672,32 @@ class ProjectPage:
         self._result_variant = variant
         self._run_error = None
         self._last_auto_error = None
+        if manual:
+            self._record_run(project, variant, result)
         self._render_run()
+
+    def _record_run(self, project: Project, variant: Variant, result: Result) -> None:
+        """Simulate button (manual Run): persist the run record (ticket 06).
+
+        Automatic re-simulations never reach this — they stay ephemeral
+        (spec ticket 12). Judgment call (flagged for review): an unsaved
+        Project has no Project file for results/ to sit next to, so the fresh
+        Run still executes and displays as an ephemeral Result, but no record
+        is written and the user is told to save first.
+        """
+        if self._path is None:
+            ui.notify(
+                "Project is unsaved — no run record written. Save the Project first; "
+                "run records are written to results/ next to the Project file.",
+                type="warning",
+            )
+            return
+        try:
+            record = write_run_record(project, variant, result, self._path, self._library)
+        except FormatError as e:
+            ui.notify(f"Run record could not be written: {e}", type="negative")
+            return
+        ui.notify(f"Run record saved: {record.dir_name}", type="positive")
 
     def _set_run_status(self, text: str) -> None:
         if self._run_status is not None:
@@ -716,6 +744,7 @@ class ProjectPage:
                         f"(ephemeral Result, {self._result.summation} summation, "
                         f"{self._result.drive_power_w:.1f} W per Source)"
                     )
+                self._render_run_records()
                 if self._result is None:
                     return
                 result = self._result
@@ -728,6 +757,55 @@ class ProjectPage:
                 self._render_audience_metrics(result)
                 self._render_receiver_results(result)
                 self._render_cap_check(result)
+
+    # -- Run records (ticket 06) --------------------------------------------------
+
+    @staticmethod
+    def _format_record_metric(value: Any) -> str:
+        """One headline Metric of a run record; None (band mode, ticket 10) shows n/a."""
+        return "n/a" if value is None else f"{value:.1f}"
+
+    def _render_run_records(self) -> None:
+        """The Project's saved run records with their Metrics, newest first (ticket 06).
+
+        Rendered on every Run-card render, so the list follows Simulate presses,
+        Project open/save and structural edits without extra refresh wiring.
+        """
+        ui.label("Run records").classes("text-subtitle1")
+        if self._path is None:
+            ui.label(
+                "No Project file yet — save the Project to enable run records "
+                "(written to results/ next to the Project file)."
+            ).classes("text-caption").mark("run-records-hint")
+            return
+        try:
+            records = list_run_records(self._path)
+        except FormatError as e:
+            ui.label(f"Run records could not be read: {e}").classes("text-negative").mark(
+                "run-records-error"
+            )
+            return
+        if not records:
+            ui.label("No saved run records yet — press Simulate to write one.").classes(
+                "text-caption"
+            ).mark("run-records-empty")
+            return
+        with ui.column().classes("w-full").mark("run-records"):
+            for i, record in enumerate(reversed(records)):
+                self._render_run_record_row(record, i)
+
+    def _render_run_record_row(self, record: RunRecord, index: int) -> None:
+        """One run record row: timestamp, Variant, headline Metrics."""
+        m = record.metrics
+        with ui.row().classes("items-center").mark(f"run-record-{index}"):
+            ui.label(f"{record.timestamp[:19].replace('T', ' ')} UTC").classes("text-caption")
+            ui.label(record.variant_name).mark(f"run-record-variant-{index}")
+            ui.label(
+                f"min {self._format_record_metric(m['min_db'])} / "
+                f"avg {self._format_record_metric(m['avg_db'])} / "
+                f"max {self._format_record_metric(m['max_db'])} dB · "
+                f"coverage {self._format_record_metric(m['coverage_pct'])}%"
+            ).mark(f"run-record-metrics-{index}")
 
     # The 8 Audience metrics of spec ticket 08, in catalog order: (label, metrics key, format).
     # Values are None in band mode (ticket 10) and then display as "n/a".
@@ -973,4 +1051,5 @@ class ProjectPage:
             return
         self._path = path
         self._update_path_label()
+        self._render_run()  # the run-records list follows the new Project path
         ui.notify(f"Saved {path.name}", type="positive")
