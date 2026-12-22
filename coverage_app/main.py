@@ -42,6 +42,7 @@ from .models import (
     Model,
     PresetLibrary,
     create_model,
+    default_model,
     delete_model,
     duplicate_model,
     load_preset_library,
@@ -64,6 +65,7 @@ from .project import (
     default_variant_settings,
     load_project,
     new_project,
+    referencing_sources,
     save_project,
     unresolved_model_names,
 )
@@ -1087,17 +1089,24 @@ class ProjectPage:
                         ).mark(f"library-delete-{i}")
                 ui.button("New Model", on_click=self._open_new_model_dialog).mark("library-new")
 
-    def _referencing_sources(self, model_name: str) -> list[str]:
-        """Sources of the open Project referencing the Model, as 'Variant/Source' names."""
+    def _reference_conflict(self, model_name: str, action: str) -> str | None:
+        """The warning message when the open Project references the Model, else None.
+
+        The shared delete/rename safety guard (review fix): both operations
+        are blocked while the open Project references the Model, and the
+        message names the referencing Sources. ``action`` is the refused
+        operation, e.g. "delete Model 'X'" or "rename Model 'X' to 'Y'".
+        Projects on disk are not loaded, so they stay protected by the schema
+        (warn on open, refuse on save — ticket 02 behavior).
+        """
         project = self._project
-        if project is None:
-            return []
-        return [
-            f"{variant.name}/{source.name}"
-            for variant in project.variants
-            for source in variant.sources
-            if source.model == model_name
-        ]
+        refs = referencing_sources(project, model_name) if project is not None else []
+        if not refs:
+            return None
+        return (
+            f"Cannot {action}: referenced by Source(s) {', '.join(refs)} "
+            "in the open Project. Reassign those Sources first."
+        )
 
     def _after_library_change(self) -> Coroutine[Any, Any, None] | None:
         """Reload the library from disk after a preset edit and propagate it.
@@ -1147,21 +1156,7 @@ class ProjectPage:
 
     def _open_new_model_dialog(self) -> None:
         """New Model: a valid draft under a unique name, edited in the Model dialog."""
-        draft = Model(
-            name=unique_model_name("New Model", self._library.names),
-            sensitivity_db=98.0,
-            power_w=100.0,
-            peak_power_w=None,
-            max_spl_continuous_db=118.0,  # 98 + 10log10(100 W)
-            max_spl_peak_db=None,
-            datasheet_max_spl_db=None,
-            pattern_h_deg=90.0,
-            pattern_v_deg=60.0,
-            lf_f10_hz=None,
-            pattern_full_hz=1000.0,
-            pattern_omni_hz=125.0,
-            band_max_spl_db=None,
-        )
+        draft = default_model(unique_model_name("New Model", self._library.names))
         self._open_model_dialog(draft, None)
 
     def _open_model_dialog(self, model: Model, original_name: str | None) -> None:
@@ -1231,16 +1226,13 @@ class ProjectPage:
             ui.notify(str(e), type="negative")
             return None
         if original_name is not None and draft.name != original_name:
-            # rename safety: same policy as delete (judgment call, flagged) —
-            # blocked while the open Project references the old name
-            refs = self._referencing_sources(original_name)
-            if refs:
-                ui.notify(
-                    f"Cannot rename Model {original_name!r} to {draft.name!r}: referenced by "
-                    f"Source(s) {', '.join(refs)} in the open Project. "
-                    "Reassign those Sources first.",
-                    type="warning",
-                )
+            # rename safety: same policy as delete (judgment call, confirmed in
+            # review) — blocked while the open Project references the old name
+            conflict = self._reference_conflict(
+                original_name, f"rename Model {original_name!r} to {draft.name!r}"
+            )
+            if conflict is not None:
+                ui.notify(conflict, type="warning")
                 return None
         try:
             if original_name is None:
@@ -1273,13 +1265,9 @@ class ProjectPage:
         so they are protected by the schema instead — they warn on open and
         refuse to save while the reference dangles (ticket 02 behavior).
         """
-        refs = self._referencing_sources(name)
-        if refs:
-            ui.notify(
-                f"Cannot delete Model {name!r}: referenced by Source(s) {', '.join(refs)} "
-                "in the open Project. Reassign those Sources first.",
-                type="warning",
-            )
+        conflict = self._reference_conflict(name, f"delete Model {name!r}")
+        if conflict is not None:
+            ui.notify(conflict, type="warning")
             return
         with self._dialog_layer:
             dialog, close = self._dismissible_dialog()

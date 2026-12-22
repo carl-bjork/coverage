@@ -24,29 +24,12 @@ from nicegui.testing.user import User
 from nicegui.testing.user_interaction import UserInteraction
 
 from coverage_app.main import ProjectPage
-from coverage_app.models import Model, save_model
+from coverage_app.models import default_model, save_model
 
 
 def write_seed_model(directory: Path, name: str = "TestBox") -> None:
-    """Write the seed TestBox Model into a presets directory."""
-    save_model(
-        Model(
-            name=name,
-            sensitivity_db=98.0,
-            power_w=300.0,
-            peak_power_w=1200.0,
-            max_spl_continuous_db=122.0,
-            max_spl_peak_db=128.0,
-            datasheet_max_spl_db=128.0,
-            pattern_h_deg=90.0,
-            pattern_v_deg=50.0,
-            lf_f10_hz=55.0,
-            pattern_full_hz=1000.0,
-            pattern_omni_hz=125.0,
-            band_max_spl_db=None,
-        ),
-        directory / f"{name}.json",
-    )
+    """Write a seed Model into a presets directory (values: models.default_model)."""
+    save_model(default_model(name), directory / f"{name}.json")
 
 
 def find_one(user: User, marker: str) -> Any:

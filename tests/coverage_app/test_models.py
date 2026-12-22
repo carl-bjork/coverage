@@ -20,8 +20,8 @@ import engine
 from coverage_app.jsonval import FormatError
 from coverage_app.models import (
     FORMAT_VERSION,
-    Model,
     create_model,
+    default_model,
     delete_model,
     duplicate_model,
     load_model,
@@ -38,36 +38,18 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO_PRESETS = REPO_ROOT / "presets"
 
 
-def _model(name: str = "TestBox") -> Model:
-    return Model(
-        name=name,
-        sensitivity_db=98.0,
-        power_w=300.0,
-        peak_power_w=1200.0,
-        max_spl_continuous_db=122.0,
-        max_spl_peak_db=128.0,
-        datasheet_max_spl_db=128.0,
-        pattern_h_deg=90.0,
-        pattern_v_deg=50.0,
-        lf_f10_hz=55.0,
-        pattern_full_hz=1000.0,
-        pattern_omni_hz=125.0,
-        band_max_spl_db=None,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Model file schema
 # ---------------------------------------------------------------------------
 
 
 def test_model_dict_round_trip() -> None:
-    model = _model()
+    model = default_model("TestBox")
     assert model_from_dict(model_to_dict(model)) == model
 
 
 def test_model_optional_fields_may_be_null() -> None:
-    data = model_to_dict(_model())
+    data = model_to_dict(default_model("TestBox"))
     for key in (
         "peak_power_w",
         "max_spl_peak_db",
@@ -83,7 +65,7 @@ def test_model_optional_fields_may_be_null() -> None:
 
 
 def test_model_band_max_spl_db() -> None:
-    data = model_to_dict(_model())
+    data = model_to_dict(default_model("TestBox"))
     data["band_max_spl_db"] = {"63": 120.0, "125": 125}
     model = model_from_dict(data)
     assert model.band_max_spl_db == {"63": 120.0, "125": 125}
@@ -91,14 +73,14 @@ def test_model_band_max_spl_db() -> None:
 
 def test_model_save_load_round_trip_is_byte_identical(tmp_path: Path) -> None:
     path = tmp_path / "TestBox.json"
-    save_model(_model(), path)
+    save_model(default_model("TestBox"), path)
     first = path.read_bytes()
     save_model(load_model(path), path)
     assert path.read_bytes() == first
 
 
 def test_model_missing_format_version() -> None:
-    data = model_to_dict(_model())
+    data = model_to_dict(default_model("TestBox"))
     del data["format_version"]
     with pytest.raises(FormatError, match="format_version"):
         model_from_dict(data, source="preset.json")
@@ -106,7 +88,7 @@ def test_model_missing_format_version() -> None:
 
 @pytest.mark.parametrize("version", [0, 2, "1", True])
 def test_model_unknown_format_version_is_a_clear_error(version) -> None:
-    data = model_to_dict(_model())
+    data = model_to_dict(default_model("TestBox"))
     data["format_version"] = version
     with pytest.raises(FormatError) as excinfo:
         model_from_dict(data, source="preset.json")
@@ -137,14 +119,14 @@ def test_model_unknown_format_version_is_a_clear_error(version) -> None:
     ],
 )
 def test_model_invalid_values_are_errors(mutate, match: str) -> None:
-    data = model_to_dict(_model())
+    data = model_to_dict(default_model("TestBox"))
     mutate(data)
     with pytest.raises(FormatError, match=match):
         model_from_dict(data)
 
 
 def test_save_model_refuses_invalid_model(tmp_path: Path) -> None:
-    model = _model()
+    model = default_model("TestBox")
     model.power_w = 0.0
     with pytest.raises(FormatError, match="power_w"):
         save_model(model, tmp_path / "bad.json")
@@ -157,8 +139,8 @@ def test_save_model_refuses_invalid_model(tmp_path: Path) -> None:
 
 
 def test_library_loads_all_json_files_indexed_by_name(tmp_path: Path) -> None:
-    save_model(_model("Alpha"), tmp_path / "a.json")
-    save_model(_model("Beta"), tmp_path / "b.json")
+    save_model(default_model("Alpha"), tmp_path / "a.json")
+    save_model(default_model("Beta"), tmp_path / "b.json")
     (tmp_path / "notes.txt").write_text("ignored", encoding="utf-8")
     library = load_preset_library(tmp_path)
     assert sorted(library.names) == ["Alpha", "Beta"]
@@ -169,7 +151,7 @@ def test_library_loads_all_json_files_indexed_by_name(tmp_path: Path) -> None:
 
 
 def test_library_require_raises_for_unknown_name(tmp_path: Path) -> None:
-    save_model(_model("Alpha"), tmp_path / "a.json")
+    save_model(default_model("Alpha"), tmp_path / "a.json")
     library = load_preset_library(tmp_path)
     with pytest.raises(FormatError, match="unknown Model 'Nope'"):
         library.require("Nope")
@@ -182,8 +164,8 @@ def test_library_missing_directory_is_a_clear_error(tmp_path: Path) -> None:
 
 
 def test_library_duplicate_model_names_are_an_error(tmp_path: Path) -> None:
-    save_model(_model("Alpha"), tmp_path / "a.json")
-    save_model(_model("Alpha"), tmp_path / "b.json")
+    save_model(default_model("Alpha"), tmp_path / "a.json")
+    save_model(default_model("Alpha"), tmp_path / "b.json")
     with pytest.raises(FormatError, match="duplicate Model name"):
         load_preset_library(tmp_path)
 
@@ -201,7 +183,7 @@ def test_library_empty_directory_gives_empty_library(tmp_path: Path) -> None:
 
 
 def test_library_preset_with_unknown_format_version(tmp_path: Path) -> None:
-    data = model_to_dict(_model())
+    data = model_to_dict(default_model("TestBox"))
     data["format_version"] = 7
     (tmp_path / "future.json").write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(FormatError, match=r"future\.json.*unknown format_version 7"):
@@ -214,7 +196,7 @@ def test_library_preset_with_unknown_format_version(tmp_path: Path) -> None:
 
 
 def test_source_references_model_by_name(tmp_path: Path) -> None:
-    save_model(_model("TestBox"), tmp_path / "TestBox.json")
+    save_model(default_model("TestBox"), tmp_path / "TestBox.json")
     library = load_preset_library(tmp_path)
 
     project = new_project()
@@ -254,7 +236,7 @@ def test_unique_model_name() -> None:
 
 
 def test_create_model_writes_file_with_format_version(tmp_path: Path) -> None:
-    path = create_model(tmp_path, _model("NewBox"))
+    path = create_model(tmp_path, default_model("NewBox"))
     assert path == tmp_path / "NewBox.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["format_version"] == FORMAT_VERSION
@@ -263,21 +245,21 @@ def test_create_model_writes_file_with_format_version(tmp_path: Path) -> None:
 
 
 def test_create_model_refuses_duplicate_name(tmp_path: Path) -> None:
-    create_model(tmp_path, _model("Box"))
+    create_model(tmp_path, default_model("Box"))
     with pytest.raises(FormatError, match="already exists"):
-        create_model(tmp_path, _model("Box"))
+        create_model(tmp_path, default_model("Box"))
     assert sorted(p.name for p in tmp_path.glob("*.json")) == ["Box.json"]
 
 
 @pytest.mark.parametrize("name", ["a/b", "a\\b", ".", ".."])
 def test_create_model_refuses_path_unsafe_names(tmp_path: Path, name: str) -> None:
     with pytest.raises(FormatError, match="file name"):
-        create_model(tmp_path, _model(name))
+        create_model(tmp_path, default_model(name))
     assert list(tmp_path.glob("*.json")) == []
 
 
 def test_create_model_validates_before_writing(tmp_path: Path) -> None:
-    model = _model("Bad")
+    model = default_model("Bad")
     model.power_w = 0.0
     with pytest.raises(FormatError, match="power_w"):
         create_model(tmp_path, model)
@@ -286,36 +268,38 @@ def test_create_model_validates_before_writing(tmp_path: Path) -> None:
 
 def test_update_model_edits_in_place_keeping_the_file_name(tmp_path: Path) -> None:
     # a file whose name differs from the Model name keeps it on a plain edit
-    save_model(_model("Box"), tmp_path / "odd-name.json")
-    path = update_model(tmp_path, replace(_model("Box"), sensitivity_db=101.0), original_name="Box")
+    save_model(default_model("Box"), tmp_path / "odd-name.json")
+    path = update_model(
+        tmp_path, replace(default_model("Box"), sensitivity_db=101.0), original_name="Box"
+    )
     assert path == tmp_path / "odd-name.json"
     assert load_model(path).sensitivity_db == 101.0
     assert sorted(p.name for p in tmp_path.glob("*.json")) == ["odd-name.json"]
 
 
 def test_update_model_rename_moves_the_file(tmp_path: Path) -> None:
-    create_model(tmp_path, _model("Box"))
-    path = update_model(tmp_path, replace(_model("Box"), name="Box II"), original_name="Box")
+    create_model(tmp_path, default_model("Box"))
+    path = update_model(tmp_path, replace(default_model("Box"), name="Box II"), original_name="Box")
     assert path == tmp_path / "Box II.json"
     assert not (tmp_path / "Box.json").exists()
     assert load_preset_library(tmp_path).names == ["Box II"]
 
 
 def test_update_model_refuses_rename_onto_existing_name(tmp_path: Path) -> None:
-    create_model(tmp_path, _model("Box"))
-    create_model(tmp_path, _model("Other"))
+    create_model(tmp_path, default_model("Box"))
+    create_model(tmp_path, default_model("Other"))
     with pytest.raises(FormatError, match="already exists"):
-        update_model(tmp_path, replace(_model("Box"), name="Other"), original_name="Box")
+        update_model(tmp_path, replace(default_model("Box"), name="Other"), original_name="Box")
     assert load_preset_library(tmp_path).names == ["Box", "Other"]  # untouched
 
 
 def test_update_model_unknown_original_name(tmp_path: Path) -> None:
     with pytest.raises(FormatError, match="no Model file defines"):
-        update_model(tmp_path, _model("Box"), original_name="Ghost")
+        update_model(tmp_path, default_model("Box"), original_name="Ghost")
 
 
 def test_duplicate_model_uses_unique_names(tmp_path: Path) -> None:
-    create_model(tmp_path, _model("Box"))
+    create_model(tmp_path, default_model("Box"))
     first = duplicate_model(tmp_path, "Box")
     second = duplicate_model(tmp_path, "Box")
     assert first.name == "Box copy"
@@ -332,7 +316,7 @@ def test_duplicate_model_unknown_name(tmp_path: Path) -> None:
 
 
 def test_delete_model_removes_the_file(tmp_path: Path) -> None:
-    create_model(tmp_path, _model("Box"))
+    create_model(tmp_path, default_model("Box"))
     delete_model(tmp_path, "Box")
     assert list(tmp_path.glob("*.json")) == []
 

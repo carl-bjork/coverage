@@ -22,8 +22,8 @@ import pytest
 
 import engine
 from coverage_app.models import (
-    Model,
     PresetLibrary,
+    default_model,
     load_model,
     load_preset_library,
     save_model,
@@ -692,24 +692,6 @@ def test_weighting_is_passed_through_to_the_engine(
 # ---------------------------------------------------------------------------
 
 
-def _test_model(name: str = "TestBox", sensitivity_db: float = 98.0) -> Model:
-    return Model(
-        name=name,
-        sensitivity_db=sensitivity_db,
-        power_w=300.0,
-        peak_power_w=1200.0,
-        max_spl_continuous_db=122.0,
-        max_spl_peak_db=128.0,
-        datasheet_max_spl_db=128.0,
-        pattern_h_deg=90.0,
-        pattern_v_deg=50.0,
-        lf_f10_hz=55.0,
-        pattern_full_hz=1000.0,
-        pattern_omni_hz=125.0,
-        band_max_spl_db=None,
-    )
-
-
 def test_model_edit_propagates_to_a_rerun(tmp_path: Path) -> None:
     """Ticket 11 propagation proof at the Run level.
 
@@ -719,14 +701,16 @@ def test_model_edit_propagates_to_a_rerun(tmp_path: Path) -> None:
     """
     presets = tmp_path / "presets"
     presets.mkdir()
-    save_model(_test_model(), presets / "TestBox.json")
+    save_model(default_model("TestBox"), presets / "TestBox.json")
     project = _project_with_sources(_source("Main", "TestBox", 10.0, 7.5))
     variant = project.variants[0]
 
     before = run_variant(project, variant, load_preset_library(presets))
 
     # the edit the preset editor performs on save (models.update_model)
-    update_model(presets, replace(_test_model(), sensitivity_db=104.0), original_name="TestBox")
+    update_model(
+        presets, replace(default_model("TestBox"), sensitivity_db=104.0), original_name="TestBox"
+    )
 
     after = run_variant(project, variant, load_preset_library(presets))
     # +6 dB sensitivity shifts every SPL value by exactly +6 dB

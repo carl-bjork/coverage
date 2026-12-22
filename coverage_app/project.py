@@ -636,3 +636,19 @@ def unresolved_model_names(project: Project, known_models: Collection[str]) -> l
     known = set(known_models)
     missing = {s.model for v in project.variants for s in v.sources if s.model not in known}
     return sorted(missing)
+
+
+def referencing_sources(project: Project, model_name: str) -> list[str]:
+    """'Variant/Source' names of the Sources referencing a Model.
+
+    The Project -> Model reference navigation for the preset library UI's
+    delete/rename safety (main.py blocks both while the open Project
+    references the Model); lives here alongside unresolved_model_names, which
+    owns the opposite direction (Project references missing from the library).
+    """
+    return [
+        f"{variant.name}/{source.name}"
+        for variant in project.variants
+        for source in variant.sources
+        if source.model == model_name
+    ]

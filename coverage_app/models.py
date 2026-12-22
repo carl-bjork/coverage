@@ -58,6 +58,33 @@ class Model:
     band_max_spl_db: dict[str, float] | None  # measured per-band max SPL, if present
 
 
+def default_model(name: str) -> Model:
+    """A starter Model under ``name`` with schema-valid arbitrary defaults.
+
+    The single factory for "a Model whose values nobody cares about": the
+    New Model dialog (main.py) and the tests that need a Model without
+    pinning its values all build it here instead of repeating the field
+    list. The defaults (98 dB / 100 W / 90°x60°) are arbitrary but valid —
+    accepted and documented in the ticket-11 delivery notes;
+    max_spl_continuous_db follows sensitivity + power (98 + 10log10(100 W)).
+    """
+    return Model(
+        name=name,
+        sensitivity_db=98.0,
+        power_w=100.0,
+        peak_power_w=None,
+        max_spl_continuous_db=118.0,
+        max_spl_peak_db=None,
+        datasheet_max_spl_db=None,
+        pattern_h_deg=90.0,
+        pattern_v_deg=60.0,
+        lf_f10_hz=None,
+        pattern_full_hz=1000.0,
+        pattern_omni_hz=125.0,
+        band_max_spl_db=None,
+    )
+
+
 def model_to_dict(model: Model) -> dict[str, Any]:
     """Serialize a Model; key order is fixed so output is deterministic."""
     return {
@@ -271,6 +298,18 @@ def _find_model_file(directory: Path, name: str) -> Path:
     return matches[0]
 
 
+def _model_file_path(directory: Path, name: str) -> Path:
+    """The "<name>.json" path for a new or renamed Model.
+
+    Refuses an existing file that does not define a Model named ``name`` —
+    one file per Model, and Model names are unique across the library.
+    """
+    path = directory / f"{name}.json"
+    if path.exists():
+        raise FormatError(f"{path}: file exists but does not define a Model named {name!r}")
+    return path
+
+
 def create_model(directory: Path, model: Model) -> Path:
     """Write a new Model file ("<name>.json"); refuses duplicate Model names.
 
@@ -281,9 +320,7 @@ def create_model(directory: Path, model: Model) -> Path:
     library = load_preset_library(directory)
     if model.name in library:
         raise FormatError(f"a Model named {model.name!r} already exists in {directory}")
-    path = directory / f"{model.name}.json"
-    if path.exists():
-        raise FormatError(f"{path}: file exists but does not define a Model named {model.name!r}")
+    path = _model_file_path(directory, model.name)
     save_model(model, path)  # validates with the load rules before writing
     return path
 
@@ -307,11 +344,7 @@ def update_model(directory: Path, model: Model, *, original_name: str) -> Path:
             f"cannot rename Model {original_name!r} to {model.name!r}: "
             f"a Model named {model.name!r} already exists in {directory}"
         )
-    new_path = directory / f"{model.name}.json"
-    if new_path.exists():
-        raise FormatError(
-            f"{new_path}: file exists but does not define a Model named {model.name!r}"
-        )
+    new_path = _model_file_path(directory, model.name)
     save_model(model, new_path)
     try:
         path.unlink()
