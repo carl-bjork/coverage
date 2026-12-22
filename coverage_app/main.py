@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Coroutine
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,9 @@ class ProjectPage:
             self._library = PresetLibrary({})
             self._preset_error = str(e)
         self.floorplan = FloorPlanEditor(self._library, on_commit=self._on_editor_commit)
+        # Run-card Receiver table name labels by Receiver index, so a rename
+        # (not a Run input) can follow into the table without a re-simulation
+        self._receiver_name_labels: dict[int, ui.label] = {}
 
     @property
     def project(self) -> Project | None:
@@ -358,32 +362,56 @@ class ProjectPage:
             ui.label("Receivers").classes("text-h6")
             for i, receiver in enumerate(project.receivers):
                 with ui.row():
-                    # every Receiver field is a Run input (the Run evaluates
-                    # each Receiver's SPL and limit check into the Result)
-                    self._bind_run(
-                        ui.input("Name", value=receiver.name).mark(f"form-receiver-name-{i}"),
-                        receiver,
-                        "name",
+                    # x, y and limit_db are Run inputs (the Run evaluates each
+                    # Receiver's SPL and limit check into the Result); the name
+                    # is not — ticket 04 precedent, like Source names
+                    fields: tuple[tuple[ValueElement, str, str], ...] = (
+                        (
+                            ui.input("Name", value=receiver.name),
+                            "name",
+                            f"form-receiver-name-{i}",
+                        ),
+                        (
+                            ui.number("x (m)", value=receiver.x, step=0.1),
+                            "x",
+                            f"form-receiver-x-{i}",
+                        ),
+                        (
+                            ui.number("y (m)", value=receiver.y, step=0.1),
+                            "y",
+                            f"form-receiver-y-{i}",
+                        ),
+                        (
+                            ui.number(
+                                "Limit (dB, empty = none)", value=receiver.limit_db, step=1.0
+                            ).props("clearable"),
+                            "limit_db",
+                            f"form-receiver-limit-{i}",
+                        ),
                     )
-                    self._bind_run(
-                        ui.number("x (m)", value=receiver.x, step=0.1).mark(f"form-receiver-x-{i}"),
-                        receiver,
-                        "x",
-                    )
-                    self._bind_run(
-                        ui.number("y (m)", value=receiver.y, step=0.1).mark(f"form-receiver-y-{i}"),
-                        receiver,
-                        "y",
-                    )
-                    self._bind_run(
-                        ui.number("Limit (dB, empty = none)", value=receiver.limit_db, step=1.0)
-                        .props("clearable")
-                        .mark(f"form-receiver-limit-{i}"),
-                        receiver,
-                        "limit_db",
-                    )
+                    for widget, field, mark in fields:
+                        widget.mark(mark)
+                        if field == "name":
+                            # no re-simulation on a rename; the Run card's
+                            # Receiver table follows the new name immediately
+                            widget.bind_value(receiver, field)
+                            self._on_client_edit(widget, partial(self._follow_receiver_rename, i))
+                        else:
+                            self._bind_run(widget, receiver, field)
                     ui.button("Remove", on_click=lambda _, i=i: self._remove_receiver(i))
             ui.button("Add Receiver", on_click=self._add_receiver)
+
+    def _follow_receiver_rename(self, index: int) -> None:
+        """Receiver name edit: names are not Run inputs (ticket 04 precedent,
+        like Source names) — no re-simulation. The Run card's Receiver table
+        follows the rename immediately (the floor-plan canvas does not draw
+        Receivers, so no canvas sync is needed)."""
+        project = self._project
+        if project is None or index >= len(project.receivers):
+            return
+        label = self._receiver_name_labels.get(index)
+        if label is not None:
+            label.text = project.receivers[index].name
 
     def _add_receiver(self) -> Coroutine[Any, Any, None] | None:
         assert self._project is not None
@@ -660,6 +688,7 @@ class ProjectPage:
             self._run_error = None
         self._run_container.clear()
         self._heatmap = None
+        self._receiver_name_labels = {}
         with self._run_container:
             with ui.card().classes("w-full"):
                 ui.label("Run").classes("text-h6")
@@ -740,7 +769,11 @@ class ProjectPage:
                 ui.label(header).classes("text-caption font-bold")
         for i, receiver in enumerate(result.receivers):
             with ui.row().classes("items-center").mark(f"run-receiver-{i}"):
-                ui.label(receiver.name)
+                # tracked so a rename (not a Run input) can follow into the
+                # table without a re-simulation — see _follow_receiver_rename
+                self._receiver_name_labels[i] = ui.label(receiver.name).mark(
+                    f"run-receiver-name-{i}"
+                )
                 ui.label(f"{receiver.x:g}")
                 ui.label(f"{receiver.y:g}")
                 ui.label(f"{receiver.spl_db:.1f}").mark(f"run-receiver-spl-{i}")

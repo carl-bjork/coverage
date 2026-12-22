@@ -145,7 +145,12 @@ class Result:
     ys: np.ndarray  # grid y coordinates (m), len = spl_db.shape[0]
     spl_db: np.ndarray  # total SPL map (dB), shape (len(ys), len(xs)), meshgrid indexing="xy"
     metrics: dict[str, Any]  # engine.run()'s full metric set over the Audience mask (see below)
-    speaker_stats: list[dict[str, Any]]  # engine.per_speaker_stats() at the Run's drive power
+    # Per-Source levels at the Run's drive power. Named source_stats per
+    # GLOSSARY.md (Source; the avoid-list bans "Speaker" in new app code) —
+    # it mirrors engine.per_speaker_stats(), which keeps its pre-glossary
+    # name under the engine.py exception (AGENTS.md); the naming conflict is
+    # documented here instead of silently chosen.
+    source_stats: list[dict[str, Any]]
     receivers: list[ReceiverResult]  # discrete-point SPL per Project Receiver
     cap_check: LimitCheck | None  # Audience max-SPL cap vs the Run's max Audience SPL
     summation: str  # resolved summation policy ("incoherent" for broadband)
@@ -441,7 +446,9 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         metrics["min_db_at_rated_power"] = None
         metrics["coverage_at_rated_power_pct"] = None
         metrics["headroom_at_worst_seat_db"] = None
-    speaker_stats = engine.per_speaker_stats(
+    # mirrors engine.run()'s stats composition; engine function name kept as
+    # the reference (engine.py exception), app-side name is source_stats
+    source_stats = engine.per_speaker_stats(
         speakers,
         presets,
         engine.maps_to_db(maps, summation),
@@ -483,7 +490,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         ys=ys,
         spl_db=total,
         metrics=metrics,
-        speaker_stats=speaker_stats,
+        source_stats=source_stats,
         receivers=receivers,
         cap_check=cap_check,
         summation=summation,

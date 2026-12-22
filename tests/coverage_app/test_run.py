@@ -63,7 +63,7 @@ METRIC_KEYS = (
     "headroom_at_worst_seat_db",
 )
 
-SPEAKER_STAT_KEYS = (
+SOURCE_STAT_KEYS = (
     "pitch_deg",
     "driven_spl_1m_db",
     "max_spl_1m_db",
@@ -72,6 +72,8 @@ SPEAKER_STAT_KEYS = (
     "spl_max_audience_db",
     "max_spl_at_farthest_point_db",
 )
+"""Per-Source stat keys (GLOSSARY vocabulary; mirrors engine.per_speaker_stats(),
+which keeps its pre-glossary name under the engine.py exception)."""
 
 
 @pytest.fixture
@@ -147,10 +149,10 @@ def _assert_matches_engine_run(project: Project, variant: Variant, library: Pres
     for key in METRIC_KEYS:
         assert result.metrics[key] == pytest.approx(expected[key], abs=1e-9), key
     # per-Source stats mirror engine.run()'s stats too (same composition)
-    assert len(result.speaker_stats) == len(summary["stats"])
-    for got, exp in zip(result.speaker_stats, summary["stats"], strict=True):
+    assert len(result.source_stats) == len(summary["stats"])
+    for got, exp in zip(result.source_stats, summary["stats"], strict=True):
         assert got["name"] == exp["name"]
-        for key in SPEAKER_STAT_KEYS:
+        for key in SOURCE_STAT_KEYS:
             assert got[key] == pytest.approx(exp[key], abs=1e-9), key
 
 
@@ -641,3 +643,37 @@ def test_cap_check_tracks_the_run_max_over_the_audience(library: PresetLibrary) 
     louder = run_variant(project, project.variants[0], library)
     assert louder.cap_check is not None
     assert louder.cap_check.value_db > result.cap_check.value_db
+
+
+# ---------------------------------------------------------------------------
+# Weighting follow-through (ticket 05: metrics follow the Run's weighting)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("weighting", ["A", "C"])
+def test_weighting_is_passed_through_to_the_engine(
+    library: PresetLibrary, monkeypatch: pytest.MonkeyPatch, weighting: str
+) -> None:
+    """The Run's weighting setting reaches every engine level computation.
+
+    In BROADBAND mode the engine's weighting_db() returns 0 dB for any
+    weighting (freq_hz is None — there is no band to weight), so none/A/C
+    produce identical SPL values until band sweeps arrive (ticket 10);
+    verified empirically against engine.run(). What is pinnable here is the
+    wiring: the Variant's weighting flows into the engine unchanged, via
+    weighting_db — the single funnel every level computation passes through
+    (speaker_spl_map, per_speaker_stats, the rated-power maps).
+    """
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    project.variants[0].settings.weighting = weighting
+    seen: list[Any] = []
+    real_weighting_db = engine.weighting_db
+
+    def spy(freq_hz: Any, w: Any) -> float:
+        seen.append(w)
+        return real_weighting_db(freq_hz, w)
+
+    monkeypatch.setattr(engine, "weighting_db", spy)
+    run_variant(project, project.variants[0], library)
+    assert seen  # the engine was actually asked (grid, rated power, stats)
+    assert all(w == weighting for w in seen)

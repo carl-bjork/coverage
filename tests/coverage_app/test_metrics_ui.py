@@ -9,7 +9,8 @@ that a weighting change (a Run input) triggers a fresh Run.
 End-to-end workflow tests are marked @pytest.mark.integration per AGENTS.md.
 """
 
-from collections.abc import AsyncGenerator
+import asyncio
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 
 import pytest
@@ -99,31 +100,87 @@ async def test_metrics_update_on_resimulation(page: tuple[ProjectPage, User]) ->
     assert avg_after == f"{result.metrics['avg_db']:.1f}"
 
 
+def _fresh_result_predicate(page: ProjectPage, previous: object) -> Callable[[], bool]:
+    """Predicate for wait_until: the page's Result is a new object."""
+
+    def predicate() -> bool:
+        return page.result is not None and page.result is not previous
+
+    return predicate
+
+
 @pytest.mark.anyio
 @pytest.mark.integration
 async def test_weighting_change_triggers_a_fresh_run(page: tuple[ProjectPage, User]) -> None:
-    """Metrics follow the Run's weighting setting: changing it re-simulates."""
+    """Metrics follow the Run's weighting setting: every change re-simulates.
+
+    CONFLICT SURFACED (ticket-05 review item 4 asked for differing SPL values
+    across weightings): in BROADBAND mode that is physically impossible — the
+    engine's weighting_db() returns 0 dB when freq_hz is None (no band to
+    weight), so none/A/C produce bit-identical SPL values (verified
+    empirically against engine.run()) until band sweeps arrive (ticket 10;
+    the Run refuses bands today). Per AGENTS.md this is surfaced rather than
+    silently chosen. What is pinned here is the wiring at its strongest
+    honest extent: each weighting change triggers a fresh Run, the setting is
+    stored on the Variant, and the displayed metrics are re-rendered from the
+    fresh Result. The weighting value's pass-through into every engine level
+    computation is pinned in test_run.py (test_weighting_is_passed_through_
+    to_the_engine).
+    """
     project_page, user = page
     await open_new_project_with_source(user, project_page)
-    result_before = project_page.result
-    assert result_before is not None
 
-    select_option(user, "settings-weighting", "A")
-    await wait_until(
-        lambda: project_page.result is not None and project_page.result is not result_before
-    )
-    project = project_page.project
-    assert project is not None
-    assert project.variants[0].settings.weighting == "A"
-    # the metrics are still displayed for the fresh Result
-    result = project_page.result
-    assert result is not None
-    assert find_one(user, "run-metric-avg_db").text == f"{result.metrics['avg_db']:.1f}"
+    for weighting in ("A", "C", "none"):
+        result_before = project_page.result
+        assert result_before is not None
+        select_option(user, "settings-weighting", weighting)
+        await wait_until(_fresh_result_predicate(project_page, result_before))
+        project = project_page.project
+        assert project is not None
+        assert project.variants[0].settings.weighting == weighting
+        # the displayed metrics are re-rendered from the fresh Result
+        result = project_page.result
+        assert result is not None
+        assert find_one(user, "run-metric-avg_db").text == f"{result.metrics['avg_db']:.1f}"
+        assert (
+            find_one(user, "run-metric-power_for_worst_seat_target_w").text
+            == f"{result.metrics['power_for_worst_seat_target_w']:.1f}"
+        )
 
 
 # ---------------------------------------------------------------------------
 # Receiver table
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_receiver_name_edit_does_not_resimulate_but_table_follows(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """A Receiver name is not a Run input (ticket 04 precedent, like Source
+    names): the edit must not re-simulate, but the Run card's Receiver table
+    follows the rename immediately."""
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)
+    user.find("Add Receiver").click()
+    await wait_until(
+        lambda: project_page.result is not None and len(project_page.result.receivers) == 1
+    )
+    result_before = project_page.result
+    assert result_before is not None
+    assert find_one(user, "run-receiver-name-0").text == "Receiver 1"
+
+    set_value(user.find(marker="form-receiver-name-0"), "Neighbor window")
+
+    # let any (wrongly) scheduled re-Run execute, then compare
+    await asyncio.sleep(0.25)
+    assert project_page.result is result_before  # no re-simulation
+    # the table label follows the rename at once
+    assert find_one(user, "run-receiver-name-0").text == "Neighbor window"
+    project = project_page.project
+    assert project is not None
+    assert project.receivers[0].name == "Neighbor window"
 
 
 @pytest.mark.anyio
