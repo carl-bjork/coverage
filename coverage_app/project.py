@@ -81,9 +81,16 @@ class Venue:
 
 @dataclass
 class Audience:
-    """The single plan-view polygon where coverage metrics apply (Project-level, shared)."""
+    """The single plan-view polygon where coverage metrics apply (Project-level, shared).
+
+    ``max_spl_cap_db`` is the Audience-level max-SPL cap (spec ticket 08: an
+    event noise norm over the whole Audience) — None = no cap check. It lives
+    on the Audience because the Audience is Project-level (GLOSSARY.md), so
+    the cap is shared by all Variants, like the polygon itself.
+    """
 
     polygon: list[Point]
+    max_spl_cap_db: float | None = None
 
 
 @dataclass
@@ -235,7 +242,12 @@ def _parse_audience(data: Any, source: str, path: str) -> Audience:
         f"{path}.polygon",
         min_points=3,
     )
-    return Audience(polygon=polygon)
+    cap = optional_number(
+        require_key(d, "max_spl_cap_db", source, f"{path}.max_spl_cap_db"),
+        source,
+        f"{path}.max_spl_cap_db",
+    )
+    return Audience(polygon=polygon, max_spl_cap_db=cap)
 
 
 def _parse_receivers(data: Any, source: str, path: str) -> list[Receiver]:
@@ -489,7 +501,10 @@ def project_to_dict(project: Project) -> dict[str, Any]:
             "ear_height_m": project.venue.ear_height_m,
             "height_m": project.venue.height_m,
         },
-        "audience": {"polygon": [_point_to_dict(p) for p in project.audience.polygon]},
+        "audience": {
+            "polygon": [_point_to_dict(p) for p in project.audience.polygon],
+            "max_spl_cap_db": project.audience.max_spl_cap_db,
+        },
         "receivers": [
             {"name": r.name, "x": r.x, "y": r.y, "limit_db": r.limit_db} for r in project.receivers
         ],
@@ -608,7 +623,8 @@ def new_project() -> Project:
             height_m=6.0,
         ),
         audience=Audience(
-            polygon=[Point(2.0, 2.0), Point(18.0, 2.0), Point(18.0, 13.0), Point(2.0, 13.0)]
+            polygon=[Point(2.0, 2.0), Point(18.0, 2.0), Point(18.0, 13.0), Point(2.0, 13.0)],
+            max_spl_cap_db=None,
         ),
         receivers=[],
         variants=[Variant(name="Variant A", sources=[], settings=default_variant_settings())],

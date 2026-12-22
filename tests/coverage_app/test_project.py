@@ -47,7 +47,9 @@ def _rich_project() -> Project:
         ear_height_m=1.7,
         height_m=8.0,
     )
-    project.audience = Audience(polygon=[Point(1, 1), Point(19, 1), Point(19, 14)])
+    project.audience = Audience(
+        polygon=[Point(1, 1), Point(19, 1), Point(19, 14)], max_spl_cap_db=95.0
+    )
     project.receivers = [
         Receiver(name="Neighbor window", x=25.5, y=-3.0, limit_db=45.0),
         Receiver(name="Stage door", x=-1.0, y=7.0, limit_db=None),
@@ -119,7 +121,7 @@ def test_handwritten_file_round_trips_value_exactly(tmp_path: Path) -> None:
     text = (
         '{"format_version": 1, "name": "Café", "venue": {"outdoor": true, "polygon": [],'
         ' "ear_height_m": 1.2, "height_m": null}, "audience": {"polygon": [{"x": 0, "y": 0},'
-        ' {"x": 10, "y": 0}, {"x": 10, "y": 10}]},'
+        ' {"x": 10, "y": 0}, {"x": 10, "y": 10}], "max_spl_cap_db": null},'
         ' "receivers": [{"name": "N", "x": 1, "y": 2, "limit_db": null}],'
         ' "variants": [{"name": "V", "sources": [], "settings": {'
         '"target_spl_db": 85, "power_w": 100, "weighting": "none", "grid_step_m": 0.5,'
@@ -133,6 +135,7 @@ def test_handwritten_file_round_trips_value_exactly(tmp_path: Path) -> None:
     assert project.name == "Café"
     assert project.venue.outdoor is True
     assert project.venue.height_m is None
+    assert project.audience.max_spl_cap_db is None
     assert project.receivers[0].limit_db is None
     # ints stay ints, so re-saving reproduces the exact same values
     data = project_to_dict(project)
@@ -140,6 +143,22 @@ def test_handwritten_file_round_trips_value_exactly(tmp_path: Path) -> None:
     assert isinstance(data["variants"][0]["settings"]["target_spl_db"], int)
     save_project(project, path, model_names=[])
     assert json.loads(path.read_text(encoding="utf-8")) == json.loads(text)
+
+
+def test_audience_max_spl_cap_round_trip(tmp_path: Path) -> None:
+    """The Audience-level max-SPL cap (ticket 05) survives save/load; null when unset."""
+    project = new_project()
+    assert project.audience.max_spl_cap_db is None
+    project.audience.max_spl_cap_db = 95.0
+    path = tmp_path / "project.json"
+    save_project(project, path, model_names=[])
+    loaded = load_project(path)
+    assert loaded.audience.max_spl_cap_db == 95.0
+    assert loaded == project
+    # unset again: null round-trips too
+    project.audience.max_spl_cap_db = None
+    save_project(project, path, model_names=[])
+    assert load_project(path).audience.max_spl_cap_db is None
 
 
 def test_outdoor_venue_height_may_be_absent_on_load() -> None:
@@ -159,6 +178,7 @@ def test_new_project_is_valid_and_fully_explicit() -> None:
     data = project_to_dict(project)
     assert project_from_dict(data) == project
     assert set(data["venue"]) == {"outdoor", "polygon", "ear_height_m", "height_m"}
+    assert set(data["audience"]) == {"polygon", "max_spl_cap_db"}
     settings = data["variants"][0]["settings"]
     assert set(settings) == {
         "target_spl_db",
@@ -241,6 +261,7 @@ def test_missing_file_is_a_clear_error(tmp_path: Path) -> None:
         (lambda d: d["venue"].pop("height_m"), "height_m"),  # indoor requires it
         (lambda d: d["venue"].pop("polygon"), "polygon"),
         (lambda d: d.pop("audience"), "audience"),
+        (lambda d: d["audience"].pop("max_spl_cap_db"), "max_spl_cap_db"),
         (lambda d: d.pop("receivers"), "receivers"),
         (lambda d: d.pop("variants"), "variants"),
         (lambda d: d["variants"][0].pop("settings"), "settings"),
@@ -286,6 +307,8 @@ def test_missing_keys_are_errors(mutate, match: str) -> None:
             "height_m",
         ),  # outdoor with height
         (lambda d: d["audience"].update(polygon=[]), "polygon"),
+        (lambda d: d["audience"].update(max_spl_cap_db="95"), "max_spl_cap_db"),
+        (lambda d: d["audience"].update(max_spl_cap_db=True), "max_spl_cap_db"),  # bool ≠ number
         (lambda d: d["audience"]["polygon"][0].update(x="0"), "x"),
         (lambda d: d["audience"]["polygon"][0].update(x=True), "x"),  # bool is not a number
         (

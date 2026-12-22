@@ -319,6 +319,15 @@ class ProjectPage:
                 "Project-level polygon where coverage metrics apply (shared by all Variants)."
             ).classes("text-caption")
             self._render_polygon(audience.polygon, "Audience polygon (plan view, m)")
+            # Audience-level max-SPL cap (spec ticket 08): a Run input — the
+            # cap check is part of the Result, so edits re-simulate
+            self._bind_run(
+                ui.number("Max SPL cap (dB, empty = none)", value=audience.max_spl_cap_db, step=1.0)
+                .props("clearable")
+                .mark("form-audience-cap"),
+                audience,
+                "max_spl_cap_db",
+            )
 
     def _render_polygon(self, points: list[Point], label: str) -> None:
         ui.label(label).classes("text-subtitle2")
@@ -349,25 +358,45 @@ class ProjectPage:
             ui.label("Receivers").classes("text-h6")
             for i, receiver in enumerate(project.receivers):
                 with ui.row():
-                    ui.input("Name", value=receiver.name).bind_value(receiver, "name")
-                    ui.number("x (m)", value=receiver.x, step=0.1).bind_value(receiver, "x")
-                    ui.number("y (m)", value=receiver.y, step=0.1).bind_value(receiver, "y")
-                    ui.number("Limit (dB, empty = none)", value=receiver.limit_db, step=1.0).props(
-                        "clearable"
-                    ).bind_value(receiver, "limit_db")
+                    # every Receiver field is a Run input (the Run evaluates
+                    # each Receiver's SPL and limit check into the Result)
+                    self._bind_run(
+                        ui.input("Name", value=receiver.name).mark(f"form-receiver-name-{i}"),
+                        receiver,
+                        "name",
+                    )
+                    self._bind_run(
+                        ui.number("x (m)", value=receiver.x, step=0.1).mark(f"form-receiver-x-{i}"),
+                        receiver,
+                        "x",
+                    )
+                    self._bind_run(
+                        ui.number("y (m)", value=receiver.y, step=0.1).mark(f"form-receiver-y-{i}"),
+                        receiver,
+                        "y",
+                    )
+                    self._bind_run(
+                        ui.number("Limit (dB, empty = none)", value=receiver.limit_db, step=1.0)
+                        .props("clearable")
+                        .mark(f"form-receiver-limit-{i}"),
+                        receiver,
+                        "limit_db",
+                    )
                     ui.button("Remove", on_click=lambda _, i=i: self._remove_receiver(i))
             ui.button("Add Receiver", on_click=self._add_receiver)
 
-    def _add_receiver(self) -> None:
+    def _add_receiver(self) -> Coroutine[Any, Any, None] | None:
         assert self._project is not None
         n = len(self._project.receivers) + 1
         self._project.receivers.append(Receiver(name=f"Receiver {n}", x=0.0, y=0.0))
         self._render_editor()
+        return self._auto_resim()
 
-    def _remove_receiver(self, index: int) -> None:
+    def _remove_receiver(self, index: int) -> Coroutine[Any, Any, None] | None:
         assert self._project is not None
         del self._project.receivers[index]
         self._render_editor()
+        return self._auto_resim()
 
     # -- Variants --------------------------------------------------------------
 
@@ -475,7 +504,9 @@ class ProjectPage:
                 "power_w",
             )
             self._bind_run(
-                ui.select(WEIGHTING_OPTIONS, label="Weighting", value=settings.weighting),
+                ui.select(WEIGHTING_OPTIONS, label="Weighting", value=settings.weighting).mark(
+                    "settings-weighting"
+                ),
                 settings,
                 "weighting",
             )
@@ -665,6 +696,77 @@ class ProjectPage:
                     .mark("run-heatmap")
                 )
                 ui.label(self._format_metrics(result)).mark("run-metrics")
+                self._render_audience_metrics(result)
+                self._render_receiver_results(result)
+                self._render_cap_check(result)
+
+    # The 8 Audience metrics of spec ticket 08, in catalog order: (label, metrics key, format).
+    # Values are None in band mode (ticket 10) and then display as "n/a".
+    AUDIENCE_METRICS: list[tuple[str, str, str]] = [
+        ("Worst-seat power (W per Source)", "power_for_worst_seat_target_w", "{:.1f}"),
+        ("Coverage at rated power (%)", "coverage_at_rated_power_pct", "{:.1f}"),
+        ("Min SPL at rated power (dB)", "min_db_at_rated_power", "{:.1f}"),
+        ("Headroom at worst seat (dB)", "headroom_at_worst_seat_db", "{:.1f}"),
+        ("Std dev over Audience (dB)", "std_db", "{:.2f}"),
+        ("Within ±3 dB of target (%)", "within_pm3db_pct", "{:.1f}"),
+        ("Within ±6 dB of target (%)", "within_pm6db_pct", "{:.1f}"),
+        ("Average SPL, energetic (dB)", "avg_db", "{:.1f}"),
+    ]
+
+    def _render_audience_metrics(self, result: Result) -> None:
+        """The 8 Audience metrics of the current Result (spec ticket 08)."""
+        ui.label("Audience metrics").classes("text-subtitle1")
+        with ui.grid(columns=2).classes("w-full"):
+            for label, key, fmt in self.AUDIENCE_METRICS:
+                ui.label(label).classes("text-caption")
+                value = result.metrics.get(key)
+                ui.label("n/a" if value is None else fmt.format(value)).mark(f"run-metric-{key}")
+
+    def _render_receiver_results(self, result: Result) -> None:
+        """Receiver table: name, position, SPL, limit, pass/fail + margin (spec ticket 08)."""
+        if not result.receivers:
+            return
+        ui.label("Receivers").classes("text-subtitle1")
+        with ui.row().classes("items-center"):
+            for header in (
+                "Name",
+                "x (m)",
+                "y (m)",
+                "SPL (dB)",
+                "Limit (dB)",
+                "Margin (dB)",
+                "Check",
+            ):
+                ui.label(header).classes("text-caption font-bold")
+        for i, receiver in enumerate(result.receivers):
+            with ui.row().classes("items-center").mark(f"run-receiver-{i}"):
+                ui.label(receiver.name)
+                ui.label(f"{receiver.x:g}")
+                ui.label(f"{receiver.y:g}")
+                ui.label(f"{receiver.spl_db:.1f}").mark(f"run-receiver-spl-{i}")
+                if receiver.limit is None:
+                    ui.label("—")
+                    ui.label("—")
+                    ui.label("no limit").classes("text-caption")
+                else:
+                    limit = receiver.limit
+                    ui.label(f"{limit.limit_db:.1f}")
+                    ui.label(f"{limit.margin_db:+.1f}").mark(f"run-receiver-margin-{i}")
+                    ui.label("pass" if limit.passed else "FAIL").classes(
+                        "text-positive" if limit.passed else "text-negative"
+                    ).mark(f"run-receiver-status-{i}")
+
+    def _render_cap_check(self, result: Result) -> None:
+        """Audience-level max-SPL cap check row (spec ticket 08)."""
+        cap = result.cap_check
+        if cap is None:
+            ui.label("Audience max-SPL cap: not set").classes("text-caption").mark("run-cap-check")
+            return
+        status = "pass" if cap.passed else "FAIL"
+        ui.label(
+            f"Audience max-SPL cap {cap.limit_db:.1f} dB: max {cap.value_db:.1f} dB over the "
+            f"Audience — {status} (margin {cap.margin_db:+.1f} dB)"
+        ).classes("text-positive" if cap.passed else "text-negative").mark("run-cap-check")
 
     @staticmethod
     def _format_metrics(result: Result) -> str:

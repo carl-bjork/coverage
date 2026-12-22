@@ -11,6 +11,7 @@ adapter composes the engine's lower-level functions rather than re-
 implementing them.
 """
 
+import math
 import tempfile
 from pathlib import Path
 from typing import Any, cast
@@ -24,6 +25,7 @@ from coverage_app.project import (
     Point,
     Position,
     Project,
+    Receiver,
     Source,
     Variant,
     default_source_aim,
@@ -34,6 +36,7 @@ from coverage_app.run import (
     Result,
     RunError,
     audience_polygon_mask,
+    check_limit,
     model_to_engine_preset,
     run_variant,
 )
@@ -53,6 +56,21 @@ METRIC_KEYS = (
     "coverage_pct",
     "n_points",
     "grid_points",
+    # WI-09 / spec-08 decision keys, composed by engine.run() exactly like the adapter
+    "power_for_worst_seat_target_w",
+    "min_db_at_rated_power",
+    "coverage_at_rated_power_pct",
+    "headroom_at_worst_seat_db",
+)
+
+SPEAKER_STAT_KEYS = (
+    "pitch_deg",
+    "driven_spl_1m_db",
+    "max_spl_1m_db",
+    "headroom_db",
+    "spl_min_audience_db",
+    "spl_max_audience_db",
+    "max_spl_at_farthest_point_db",
 )
 
 
@@ -128,6 +146,12 @@ def _assert_matches_engine_run(project: Project, variant: Variant, library: Pres
     expected = summary["metrics"]
     for key in METRIC_KEYS:
         assert result.metrics[key] == pytest.approx(expected[key], abs=1e-9), key
+    # per-Source stats mirror engine.run()'s stats too (same composition)
+    assert len(result.speaker_stats) == len(summary["stats"])
+    for got, exp in zip(result.speaker_stats, summary["stats"], strict=True):
+        assert got["name"] == exp["name"]
+        for key in SPEAKER_STAT_KEYS:
+            assert got[key] == pytest.approx(exp[key], abs=1e-9), key
 
 
 # ---------------------------------------------------------------------------
@@ -432,3 +456,188 @@ def test_concave_polygon_mask_excludes_the_notch() -> None:
     assert mask[5, 5]  # (5, 5) is the concave vertex -> boundary, included
     assert not mask[8, 8]  # (8, 8) inside the notch -> outside the polygon
     assert not mask[10, 10]  # (10, 10) outside the polygon entirely
+
+
+# ---------------------------------------------------------------------------
+# Receivers (ticket 05): discrete-point SPL through the engine map functions
+# ---------------------------------------------------------------------------
+
+
+def test_receiver_spl_equals_grid_value_at_matching_coordinates(
+    library: PresetLibrary,
+) -> None:
+    """A Receiver on a grid point reports exactly that grid point's SPL.
+
+    The Receiver is evaluated as a 1x1 grid through the same engine map
+    functions, so the physics is identical to the grid computation.
+    """
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    project.receivers.append(Receiver(name="Grid point", x=12.0, y=8.0))
+    result = run_variant(project, project.variants[0], library)
+    ix = int(np.abs(result.xs - 12.0).argmin())
+    iy = int(np.abs(result.ys - 8.0).argmin())
+    assert result.xs[ix] == pytest.approx(12.0)
+    assert result.ys[iy] == pytest.approx(8.0)
+    assert len(result.receivers) == 1
+    receiver = result.receivers[0]
+    assert receiver.name == "Grid point"
+    assert receiver.spl_db == pytest.approx(result.spl_db[iy, ix], abs=1e-9)
+
+
+def test_receiver_spl_matches_analytic_on_axis_free_field(library: PresetLibrary) -> None:
+    """Physics pin: on-axis, the Receiver SPL is sens + 10log10(P) - 20log10(r)."""
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    variant = project.variants[0]
+    # aim the Source exactly at the Receiver point (ear height 1.2 m):
+    # direction (6, 0, -4.8), so yaw 0 and pitch = atan2(4.8, 6)
+    variant.sources[0].aim.yaw_deg = 0.0
+    variant.sources[0].aim.pitch_deg = math.degrees(math.atan2(4.8, 6.0))
+    project.receivers.append(Receiver(name="On axis", x=16.0, y=7.5))
+    result = run_variant(project, variant, library)
+    r = math.hypot(6.0, 4.8)
+    preset = cast(dict[str, Any], engine.SPEAKER_PRESETS["C5215-W MKIII"])
+    expected = (
+        preset["sensitivity_db"]
+        + 10.0 * math.log10(variant.settings.power_w)
+        - 20.0 * math.log10(r)
+    )
+    assert result.receivers[0].spl_db == pytest.approx(expected, abs=1e-9)
+
+
+def test_receiver_outside_the_run_window_still_evaluates(library: PresetLibrary) -> None:
+    """Receivers are independent of the Run window (e.g. a neighbour's window)."""
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    project.receivers.append(Receiver(name="Neighbor", x=25.5, y=-3.0))
+    result = run_variant(project, project.variants[0], library)
+    assert len(result.receivers) == 1
+    spl = result.receivers[0].spl_db
+    assert math.isfinite(spl)
+    # same value as a direct engine 1x1 evaluation at those coordinates
+    variant = project.variants[0]
+    source = variant.sources[0]
+    speakers = [
+        {
+            "name": source.name,
+            "position": [source.position.x, source.position.y, source.position.z],
+            "yaw_deg": source.aim.yaw_deg,
+            "pitch_deg": source.aim.pitch_deg,
+        }
+    ]
+    presets = [model_to_engine_preset(library.require(source.model))]
+    maps = engine.speaker_maps(
+        speakers,
+        presets,
+        np.array([25.5]),
+        np.array([-3.0]),
+        project.venue.ear_height_m,
+        variant.settings.power_w,
+        None,
+        variant.settings.weighting,
+        air_db_per_m=variant.settings.air_absorption_db_per_m,
+        summation="incoherent",
+    )
+    expected = float(engine.combine_maps(maps, "incoherent")[0, 0])
+    assert spl == pytest.approx(expected, abs=1e-9)
+
+
+def test_receiver_without_limit_has_no_check(library: PresetLibrary) -> None:
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    project.receivers.append(Receiver(name="R", x=12.0, y=8.0, limit_db=None))
+    result = run_variant(project, project.variants[0], library)
+    assert result.receivers[0].limit is None
+
+
+def test_receiver_limit_check_pass_fail_and_margin(library: PresetLibrary) -> None:
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    project.receivers.append(Receiver(name="R", x=12.0, y=8.0, limit_db=None))
+    spl = run_variant(project, project.variants[0], library).receivers[0].spl_db
+
+    # exactly at the limit: pass, margin 0
+    project.receivers[0].limit_db = spl
+    check = run_variant(project, project.variants[0], library).receivers[0].limit
+    assert check is not None
+    assert check.passed is True
+    assert check.margin_db == pytest.approx(0.0, abs=1e-9)
+    assert check.limit_db == pytest.approx(spl)
+
+    # 10 dB over the limit: fail, negative margin
+    project.receivers[0].limit_db = spl - 10.0
+    check = run_variant(project, project.variants[0], library).receivers[0].limit
+    assert check is not None
+    assert check.passed is False
+    assert check.margin_db == pytest.approx(-10.0, abs=1e-9)
+
+    # 5 dB under the limit: pass, positive margin
+    project.receivers[0].limit_db = spl + 5.0
+    check = run_variant(project, project.variants[0], library).receivers[0].limit
+    assert check is not None
+    assert check.passed is True
+    assert check.margin_db == pytest.approx(5.0, abs=1e-9)
+
+
+def test_check_limit_margin_sign_convention() -> None:
+    """margin = limit - value; pass when value <= limit (margin >= 0).
+
+    Spec ticket 08 requires pass/fail + margin in dB without pinning the sign;
+    this is the app's convention (flagged in the ticket report).
+    """
+    at = check_limit(80.0, 80.0)
+    assert at is not None and at.passed and at.margin_db == 0.0
+    under = check_limit(75.0, 80.0)
+    assert under is not None and under.passed and under.margin_db == 5.0
+    over = check_limit(85.0, 80.0)
+    assert over is not None and not over.passed and over.margin_db == -5.0
+    assert check_limit(85.0, None) is None
+
+
+# ---------------------------------------------------------------------------
+# Audience-level max-SPL cap (ticket 05)
+# ---------------------------------------------------------------------------
+
+
+def test_cap_check_is_none_when_no_cap_is_set(library: PresetLibrary) -> None:
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    result = run_variant(project, project.variants[0], library)
+    assert result.cap_check is None
+
+
+def test_cap_check_pass_fail_and_margin(library: PresetLibrary) -> None:
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    max_db = run_variant(project, project.variants[0], library).metrics["max_db"]
+
+    # cap exactly at the Run's max Audience SPL: pass, margin 0
+    project.audience.max_spl_cap_db = max_db
+    cap = run_variant(project, project.variants[0], library).cap_check
+    assert cap is not None
+    assert cap.value_db == pytest.approx(max_db, abs=1e-9)
+    assert cap.limit_db == pytest.approx(max_db)
+    assert cap.passed is True
+    assert cap.margin_db == pytest.approx(0.0, abs=1e-9)
+
+    # cap 3 dB below the max: fail, margin -3
+    project.audience.max_spl_cap_db = max_db - 3.0
+    cap = run_variant(project, project.variants[0], library).cap_check
+    assert cap is not None
+    assert cap.passed is False
+    assert cap.margin_db == pytest.approx(-3.0, abs=1e-9)
+
+    # cap 3 dB above the max: pass, margin +3
+    project.audience.max_spl_cap_db = max_db + 3.0
+    cap = run_variant(project, project.variants[0], library).cap_check
+    assert cap is not None
+    assert cap.passed is True
+    assert cap.margin_db == pytest.approx(3.0, abs=1e-9)
+
+
+def test_cap_check_tracks_the_run_max_over_the_audience(library: PresetLibrary) -> None:
+    """The cap value is the Run's maximum SPL over the Audience mask."""
+    project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
+    project.audience.max_spl_cap_db = 200.0  # far above: always passes
+    result = run_variant(project, project.variants[0], library)
+    assert result.cap_check is not None
+    assert result.cap_check.value_db == pytest.approx(result.metrics["max_db"], abs=1e-9)
+    # and it follows re-simulation: more drive power raises the max
+    project.variants[0].settings.power_w = 400.0
+    louder = run_variant(project, project.variants[0], library)
+    assert louder.cap_check is not None
+    assert louder.cap_check.value_db > result.cap_check.value_db

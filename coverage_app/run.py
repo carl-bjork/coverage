@@ -13,6 +13,17 @@ is refused with a clear error (band sweeps are ticket 10). Runs never re-solve
 auto-aim: the Aim stored on each Source is used as-is (spec ticket 12;
 the explicit auto-aim action is ticket 09).
 
+Scope (ticket 05): the Result carries the full decision-metric catalog of
+spec ticket 08 — the 8 Audience metrics, per-Receiver SPL with optional
+limit checks, and the Audience-level max-SPL cap check. The Audience metric
+composition mirrors engine.run() EXACTLY (engine.metrics() plus the WI-09
+decision keys: worst-seat power solve, rated_power_metrics() figures,
+per_speaker_stats()), so app metrics are semantically identical to the CLI.
+Receiver SPL is evaluated through the same engine map functions on a 1x1
+grid at the Receiver's coordinates, so the physics matches the grid
+computation exactly. Line Array per-Element + array-total power metrics are
+ticket 07; per-band metrics are ticket 10.
+
 Schema -> engine mapping (judgment calls, flagged for review):
 - Venue window: the engine grid is a rectangle from the origin
   (build_grid(room, step) with room["length"]/room["width"]). An indoor Venue
@@ -49,6 +60,7 @@ Aim, Run, Result, Metric.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -78,6 +90,47 @@ class RunError(ValueError):
 
 
 @dataclass
+class LimitCheck:
+    """One SPL value evaluated against a limit: pass/fail + margin in dB.
+
+    Margin sign convention (spec ticket 08 requires "pass/fail + margin in
+    dB" without pinning the sign; this is the app's convention, flagged for
+    review): ``margin_db = limit_db - value_db``, so the margin is >= 0
+    exactly when the limit holds — pass when ``value_db <= limit_db``
+    (a value exactly at the limit passes with margin 0).
+    """
+
+    limit_db: float
+    value_db: float
+    margin_db: float
+    passed: bool
+
+
+def check_limit(value_db: float, limit_db: float | None) -> LimitCheck | None:
+    """Evaluate one SPL value against an optional limit; None when no limit is set."""
+    if limit_db is None:
+        return None
+    margin_db = limit_db - value_db
+    return LimitCheck(
+        limit_db=limit_db,
+        value_db=value_db,
+        margin_db=margin_db,
+        passed=margin_db >= 0.0,
+    )
+
+
+@dataclass
+class ReceiverResult:
+    """One Receiver's evaluation in a Run: SPL at the discrete point + optional limit check."""
+
+    name: str
+    x: float
+    y: float
+    spl_db: float
+    limit: LimitCheck | None  # None when the Receiver has no limit_db set
+
+
+@dataclass
 class Result:
     """The output of one Run: coverage map + Metric values (GLOSSARY.md).
 
@@ -91,11 +144,23 @@ class Result:
     xs: np.ndarray  # grid x coordinates (m), len = spl_db.shape[1]
     ys: np.ndarray  # grid y coordinates (m), len = spl_db.shape[0]
     spl_db: np.ndarray  # total SPL map (dB), shape (len(ys), len(xs)), meshgrid indexing="xy"
-    metrics: dict[str, float]  # engine.metrics() over the Audience mask
+    metrics: dict[str, Any]  # engine.run()'s full metric set over the Audience mask (see below)
+    speaker_stats: list[dict[str, Any]]  # engine.per_speaker_stats() at the Run's drive power
+    receivers: list[ReceiverResult]  # discrete-point SPL per Project Receiver
+    cap_check: LimitCheck | None  # Audience max-SPL cap vs the Run's max Audience SPL
     summation: str  # resolved summation policy ("incoherent" for broadband)
     drive_power_w: float  # per-Source drive power actually used (after calibration)
     target_spl_db: float
     stale: bool = False
+
+    # ``metrics`` key sets (mirroring engine.run()'s summary dict):
+    # - engine.metrics(): min_db, max_db, avg_db, mean_of_db, uniformity_db,
+    #   std_db, within_pm3db_pct, within_pm6db_pct, coverage_pct, n_points,
+    #   grid_points — all at the Run's drive power, over the Audience mask.
+    # - WI-09 / spec-08 decision keys: power_for_worst_seat_target_w,
+    #   min_db_at_rated_power, coverage_at_rated_power_pct,
+    #   headroom_at_worst_seat_db (the last three are None in band mode,
+    #   where rated_power_metrics() returns None — ticket 10).
 
 
 def model_to_engine_preset(model: Model) -> dict[str, object]:
@@ -151,6 +216,42 @@ def audience_polygon_mask(xs: np.ndarray, ys: np.ndarray, polygon: list[Point]) 
             ) ** 2 <= MASK_BOUNDARY_EPS_M**2
         on_boundary |= on_segment
     return (inside | on_boundary).reshape(gx.shape)
+
+
+def _point_spl_db(
+    speakers: list[dict[str, Any]],
+    presets: list[dict[str, Any]],
+    x: float,
+    y: float,
+    listener_z: float,
+    drive_power_w: float,
+    weighting: str,
+    air_db_per_m: float,
+    summation: str,
+) -> float:
+    """Total SPL at one discrete point (a Receiver), in dB.
+
+    Evaluated as a 1x1 grid through the same engine map functions the Run
+    grid uses (speaker_maps + combine_maps at the Run's drive power,
+    weighting, air absorption and summation), so the physics matches the
+    grid computation exactly — a Receiver sitting on a grid point reports
+    exactly that grid point's value. The point may lie anywhere (e.g. a
+    neighbour's window outside the Venue); it is independent of the Run
+    window.
+    """
+    maps = engine.speaker_maps(
+        speakers,
+        presets,
+        np.array([x]),
+        np.array([y]),
+        listener_z,
+        drive_power_w,
+        None,
+        weighting,
+        air_db_per_m=air_db_per_m,
+        summation=summation,
+    )
+    return float(engine.combine_maps(maps, summation)[0, 0])
 
 
 def _run_window(project: Project, variant: Variant) -> tuple[float, float, float, float]:
@@ -309,14 +410,83 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         summation=summation,
     )
     total = engine.combine_maps(maps, summation)
-    metrics = engine.metrics(total, xs, ys, settings.target_spl_db, mask=mask)
+    target = settings.target_spl_db
+    metrics = engine.metrics(total, xs, ys, target, mask=mask)
+    # Decision metrics (WI-09 / spec ticket 08) — composition mirrored
+    # EXACTLY from engine.run() so app metrics are semantically identical
+    # to the CLI (verified metric-for-metric in tests).
+    metrics["power_for_worst_seat_target_w"] = drive_power_w * 10.0 ** (
+        (target - metrics["min_db"]) / 10.0
+    )
+    rated = engine.rated_power_metrics(
+        speakers,
+        presets,
+        xs,
+        ys,
+        listener_z,
+        None,
+        weighting,
+        target,
+        mask=mask,
+        air_db_per_m=air,
+        summation=summation,
+    )
+    if rated is not None:
+        metrics["min_db_at_rated_power"] = rated["min_db"]
+        metrics["coverage_at_rated_power_pct"] = rated["coverage_pct"]
+        metrics["headroom_at_worst_seat_db"] = rated["min_db"] - target
+    else:
+        # band mode (ticket 10): per-band rated power / max SPL is not
+        # modeled (WI-11), so the rated-power figures are n/a
+        metrics["min_db_at_rated_power"] = None
+        metrics["coverage_at_rated_power_pct"] = None
+        metrics["headroom_at_worst_seat_db"] = None
+    speaker_stats = engine.per_speaker_stats(
+        speakers,
+        presets,
+        engine.maps_to_db(maps, summation),
+        xs,
+        ys,
+        listener_z,
+        drive_power_w,
+        None,
+        weighting,
+    )
+    receivers = []
+    for receiver in project.receivers:
+        spl_db = _point_spl_db(
+            speakers,
+            presets,
+            receiver.x,
+            receiver.y,
+            listener_z,
+            drive_power_w,
+            weighting,
+            air,
+            summation,
+        )
+        receivers.append(
+            ReceiverResult(
+                name=receiver.name,
+                x=receiver.x,
+                y=receiver.y,
+                spl_db=spl_db,
+                limit=check_limit(spl_db, receiver.limit_db),
+            )
+        )
+    # Audience-level max-SPL cap (spec ticket 08) vs the Run's maximum SPL
+    # over the Audience (metrics["max_db"] is masked to the Audience polygon)
+    cap_check = check_limit(float(metrics["max_db"]), project.audience.max_spl_cap_db)
     return Result(
         variant_name=variant.name,
         xs=xs,
         ys=ys,
         spl_db=total,
         metrics=metrics,
+        speaker_stats=speaker_stats,
+        receivers=receivers,
+        cap_check=cap_check,
         summation=summation,
         drive_power_w=drive_power_w,
-        target_spl_db=settings.target_spl_db,
+        target_spl_db=target,
     )
