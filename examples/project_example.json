@@ -1,0 +1,131 @@
+{
+  "format_version": 1,
+  "name": "Alternativ A: 2 högtalare per kortsida (4 st totalt)",
+  "venue": {
+    "outdoor": false,
+    "polygon": [
+      {
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "x": 30.0,
+        "y": 0.0
+      },
+      {
+        "x": 30.0,
+        "y": 15.0
+      },
+      {
+        "x": 0.0,
+        "y": 15.0
+      }
+    ],
+    "ear_height_m": 1.5,
+    "height_m": 10.0
+  },
+  "audience": {
+    "polygon": [
+      {
+        "x": 2.0,
+        "y": 0.0
+      },
+      {
+        "x": 28.0,
+        "y": 0.0
+      },
+      {
+        "x": 28.0,
+        "y": 15.0
+      },
+      {
+        "x": 2.0,
+        "y": 15.0
+      }
+    ],
+    "max_spl_cap_db": null
+  },
+  "receivers": [],
+  "variants": [
+    {
+      "name": "Variant A",
+      "sources": [
+        {
+          "name": "W1",
+          "type": "point",
+          "model": "C5215-W MKIII",
+          "position": {
+            "x": 0.5,
+            "y": 3.75,
+            "z": 7.0
+          },
+          "aim": {
+            "yaw_deg": 0.0,
+            "pitch_deg": 25.0
+          }
+        },
+        {
+          "name": "W2",
+          "type": "point",
+          "model": "C5215-W MKIII",
+          "position": {
+            "x": 0.5,
+            "y": 11.25,
+            "z": 7.0
+          },
+          "aim": {
+            "yaw_deg": 0.0,
+            "pitch_deg": 25.0
+          }
+        },
+        {
+          "name": "E1",
+          "type": "point",
+          "model": "C5215-W MKIII",
+          "position": {
+            "x": 29.5,
+            "y": 3.75,
+            "z": 7.0
+          },
+          "aim": {
+            "yaw_deg": 180.0,
+            "pitch_deg": 25.0
+          }
+        },
+        {
+          "name": "E2",
+          "type": "point",
+          "model": "C5215-W MKIII",
+          "position": {
+            "x": 29.5,
+            "y": 11.25,
+            "z": 7.0
+          },
+          "aim": {
+            "yaw_deg": 180.0,
+            "pitch_deg": 25.0
+          }
+        }
+      ],
+      "settings": {
+        "target_spl_db": 85.0,
+        "power_w": 25.0,
+        "weighting": "none",
+        "grid_step_m": 0.5,
+        "summation": "auto",
+        "frequency_bands_hz": null,
+        "color_range_db": [
+          70.0,
+          100.0
+        ],
+        "air_absorption_db_per_m": 0.0,
+        "auto_aim": {
+          "pitch_min_deg": 0.0,
+          "pitch_max_deg": 45.0,
+          "pitch_step_deg": 1.0
+        },
+        "calibrate_avg_db": 85.0
+      }
+    }
+  ]
+}
