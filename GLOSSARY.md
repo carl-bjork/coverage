@@ -49,8 +49,12 @@ The direction a **Source** or **Element** faces: yaw in plan plus downward tilt 
 _Avoid_: Angle (unqualified)
 
 **Run**:
-One evaluation of a **Variant**, producing a **Result**.
+One evaluation of a **Variant**, producing a **Result** — in broadband mode a single Result; in band mode one Result per **Band** (held in a BandSweepResult).
 _Avoid_: Simulation (as a noun for the event), job
+
+**Band**:
+A frequency band (Hz) of a band-mode **Run**. A band-mode Run produces one **Result** per **Band** (held in a BandSweepResult); broadband means no Band. Added 2026-12-21 with ticket 10 (user-approved wording).
+_Avoid_: Frequency slot, octave (unqualified — bands need not be octaves)
 
 **Result**:
 The output of a **Run**: coverage maps and **Metric** values. A Result is either *ephemeral* (in-memory, produced by an automatic re-simulation during editing) or *persisted* (a run record in `results/`, written only on explicit user action — wayfinder ticket 12).
