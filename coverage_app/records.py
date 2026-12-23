@@ -54,6 +54,16 @@ Judgment calls (flagged for review):
 - **Index consistency.** index.json is written after the artifacts; listing
   skips entries whose run directory was deleted manually, so manual cleanup
   never breaks the UI list.
+- **Band-mode Runs (ticket 10).** Judgment call (flagged for review): a
+  Simulate on a band Variant writes ONE run record PER BAND (the UI loops
+  the BandSweepResult's per-band Results through write_run_record), not one
+  record holding all bands. Each band Result is a complete Result, so every
+  record stays self-describing with the existing artifact set; the band is
+  carried in the run-directory name (-<freq>hz suffix), in inputs.json
+  (run.freq_hz — the embedded Project document already captures
+  frequency_bands_hz), in metrics.json (freq_hz) and in the index entry
+  (freq_hz, optional on read so pre-ticket-10 index.json files still parse).
+  Automatic re-simulations stay ephemeral regardless.
 
 Vocabulary per GLOSSARY.md: Project, Variant, Source, Model, Run, Result,
 Metric.
@@ -128,6 +138,7 @@ class RunRecord:
     drive_power_w: float  # per-Source drive power actually used (after calibration)
     target_spl_db: float
     metrics: dict[str, Any]  # the catalog Metrics (CATALOG_METRIC_KEYS), values may be None
+    freq_hz: float | None = None  # None = broadband record; set on per-band records (ticket 10)
 
 
 def results_dir(project_path: Path) -> Path:
@@ -145,9 +156,18 @@ def _variant_slug(name: str) -> str:
     return slug or "variant"
 
 
-def _run_dir_name(timestamp: datetime, variant_name: str, taken: set[str]) -> str:
-    """Timestamped run-directory name; -2, -3, ... suffixes on collision."""
+def _run_dir_name(
+    timestamp: datetime, variant_name: str, taken: set[str], freq_hz: float | None = None
+) -> str:
+    """Timestamped run-directory name; -2, -3, ... suffixes on collision.
+
+    Band-mode records (ticket 10) carry their band: a -<freq>hz suffix
+    appended before any collision suffix, so one Simulate's per-band records
+    get distinct, self-describing directory names.
+    """
     base = f"{timestamp:%Y%m%d-%H%M%S}-{_variant_slug(variant_name)}"
+    if freq_hz is not None:
+        base = f"{base}-{freq_hz:g}hz"
     name = base
     suffix = 2
     while name in taken:
@@ -188,6 +208,7 @@ def _inputs_snapshot(
             "summation": result.summation,
             "drive_power_w": result.drive_power_w,
             "target_spl_db": result.target_spl_db,
+            "freq_hz": result.freq_hz,  # None = broadband; per-band records carry the band
         },
         "project": project_to_dict(project),
         "models": models,
@@ -210,6 +231,7 @@ def _metrics_document(variant: Variant, result: Result) -> dict[str, Any]:
     return {
         "format_version": FORMAT_VERSION,
         "variant": variant.name,
+        "freq_hz": result.freq_hz,  # None = broadband; per-band records carry the band
         "metrics": _jsonable(result.metrics),
         "source_stats": _jsonable(result.source_stats),
         "receivers": [
@@ -273,6 +295,7 @@ def _write_coverage_png(path: Path, project: Project, variant: Variant, result: 
     ]
     settings = variant.settings
     mask = audience_polygon_mask(result.xs, result.ys, project.audience.polygon)
+    band_text = "" if result.freq_hz is None else f", {result.freq_hz:g} Hz band"
     try:
         engine.write_png(
             result.spl_db,
@@ -284,8 +307,8 @@ def _write_coverage_png(path: Path, project: Project, variant: Variant, result: 
             path,
             color_range=(settings.color_range_min_db, settings.color_range_max_db),
             title=(
-                f"{variant.name} — coverage at {project.venue.ear_height_m:g} m ear height, "
-                f"target {result.target_spl_db:g} dB"
+                f"{variant.name} — coverage at {project.venue.ear_height_m:g} m ear height"
+                f"{band_text}, target {result.target_spl_db:g} dB"
             ),
             mask=mask,
         )
@@ -307,9 +330,11 @@ def write_run_record(
     Writes the run directory (inputs.json, metrics.json, metrics.csv,
     coverage.csv, coverage.png) and appends the record's metadata to
     index.json. ``now`` injects the timestamp (tests); default is the
-    current UTC time. Raises FormatError on any read/write/validation
-    problem; a failed artifact write removes the partial run directory
-    again (no orphans on disk).
+    current UTC time. A per-band Result (freq_hz set, ticket 10) writes a
+    band-suffixed record; the caller (the UI's Simulate on a band Variant)
+    loops the band Results through this function once per band. Raises
+    FormatError on any read/write/validation problem; a failed artifact
+    write removes the partial run directory again (no orphans on disk).
     """
     timestamp = now if now is not None else datetime.now(UTC)
     out_root = results_dir(project_path)
@@ -317,7 +342,7 @@ def write_run_record(
     taken = {entry["dir"] for entry in index["runs"]}
     if out_root.is_dir():
         taken |= {p.name for p in out_root.iterdir() if p.is_dir()}
-    dir_name = _run_dir_name(timestamp, variant.name, taken)
+    dir_name = _run_dir_name(timestamp, variant.name, taken, result.freq_hz)
     run_dir = out_root / dir_name
     try:
         run_dir.mkdir(parents=True, exist_ok=False)
@@ -345,6 +370,7 @@ def write_run_record(
         drive_power_w=result.drive_power_w,
         target_spl_db=result.target_spl_db,
         metrics=_jsonable({key: result.metrics.get(key) for key in CATALOG_METRIC_KEYS}),
+        freq_hz=result.freq_hz,
     )
     # index last: a failed artifact write must not leave a dangling index entry
     index["runs"].append(_record_to_dict(record))
@@ -366,6 +392,7 @@ def _record_to_dict(record: RunRecord) -> dict[str, Any]:
         "drive_power_w": record.drive_power_w,
         "target_spl_db": record.target_spl_db,
         "metrics": dict(record.metrics),
+        "freq_hz": record.freq_hz,
     }
 
 
@@ -399,6 +426,9 @@ def _parse_record(data: Any, source: str, path: str) -> RunRecord:
         )
         for key in CATALOG_METRIC_KEYS
     }
+    # freq_hz is optional on read: index.json files written before band
+    # records existed (ticket 10) have no key and mean broadband (None).
+    fields["freq_hz"] = optional_number(d.get("freq_hz"), source, f"{path}.freq_hz")
     return RunRecord(**fields)
 
 

@@ -20,6 +20,7 @@ from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
     anyio_backend,
     find_one,
     open_new_project_with_source,
+    save_project_as,
     set_value,
     snapshot_tree,
     wait_until,
@@ -40,19 +41,6 @@ async def page(tmp_path: Path) -> AsyncGenerator[tuple[ProjectPage, User]]:
     project_page = ProjectPage(presets)
     async with user_simulation(root=project_page.build) as user:
         yield project_page, user
-
-
-async def save_project_as(user: User, directory: Path, name: str = "hall.json") -> Path:
-    """Save through the Save As dialog, like test_main.py's round-trip test."""
-    user.find(marker="toolbar-save").click()
-    await user.should_see("Save Project As")
-    set_value(user.find(marker="file-dialog-path"), str(directory))
-    user.find(marker="file-dialog-go").click()
-    set_value(user.find(marker="file-dialog-name"), name)
-    user.find(marker="file-dialog-confirm").click()
-    path = directory / name
-    assert path.exists(), "project file was not written"
-    return path
 
 
 def test_index_metric_keys_match_the_ui_metric_catalog() -> None:

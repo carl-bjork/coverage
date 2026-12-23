@@ -9,11 +9,19 @@ automatic re-simulations during editing produce ephemeral in-memory Results only
 (spec ticket 12; persistence is records.py, ticket 06). engine.py itself is
 not modified.
 
-Scope (ticket 04): broadband Runs only. A Variant with frequency_bands_hz set
-is refused with a clear error (band sweeps are ticket 10). Runs never re-solve
+Scope (ticket 04): broadband Runs. Scope (ticket 10): band-mode Runs — a
+Variant with frequency_bands_hz set runs through run_variant_bands(), which
+loops the bands through the SAME per-frequency composition
+(_run_at_frequency) with freq_hz set per band (grid, mask, Models, settings
+identical; summation resolved per band via engine.resolve_summation;
+calibration solves per band, like engine.run_bands()). run_variant() keeps
+its broadband contract (-> Result) and refuses band Variants with a pointer
+to run_variant_bands(): a union return type would force every existing
+broadband call site (50 in tests/) to narrow, which the mypy gate over all
+files forbids without an out-of-scope test rewrite. Runs never re-solve
 auto-aim: the Aim stored on each Source is used as-is (spec ticket 12). The
 explicit auto-aim action is auto_aim_source() below (ticket 09) — the only
-writer of solved Aim.
+writer of solved Aim; it stays broadband-only (band Variants are refused).
 
 Scope (ticket 05): the Result carries the full decision-metric catalog of
 spec ticket 08 — the 8 Audience metrics, per-Receiver SPL with optional
@@ -24,7 +32,15 @@ per_speaker_stats()), so app metrics are semantically identical to the CLI.
 Receiver SPL is evaluated through the same engine map functions on a 1x1
 grid at the Receiver's coordinates, so the physics matches the grid
 computation exactly. Line Array per-Element + array-total power metrics are
-ticket 07; per-band metrics are ticket 10.
+ticket 07; per-band metrics are ticket 10 (below).
+
+Scope (ticket 10): band-mode Runs produce one Result per frequency band
+(BandSweepResult), each carrying its band in ``freq_hz``, its own resolved
+summation and its own drive power. Per-band headroom is n/a —
+rated_power_metrics() returns None in band mode (per-band max SPL is not
+modeled, WI-11) — and the UI displays n/a rather than computing a broadband
+headroom for a band. Weighting physically affects values in band mode
+(engine.weighting_db() returns 0 dB only without a band).
 
 Schema -> engine mapping (judgment calls, flagged for review):
 - Venue window: the engine grid is a rectangle from the origin
@@ -51,9 +67,10 @@ Schema -> engine mapping (judgment calls, flagged for review):
   engine.solve_power_for_avg_db at the stored Aim. The engine's run() solves
   twice (provisional power for its auto-aim sweep, then exact re-calibration);
   Runs never auto-aim, so one solve at the final Aim is exact.
-- Weighting: passed through to the engine; in broadband mode the engine's
-  weighting_db() returns 0 dB for any weighting (no band to weight), so
-  A/C weighting is a no-op until ticket 10.
+- Weighting: passed through to the engine with the Run's freq_hz. In
+  broadband mode the engine's weighting_db() returns 0 dB for any weighting
+  (no band to weight), so A/C weighting is a no-op there; in band mode
+  (ticket 10) it physically shifts every per-band level.
 
 Vocabulary per GLOSSARY.md: Project, Variant, Venue, Audience, Source, Model,
 Aim, Run, Result, Metric.
@@ -70,7 +87,7 @@ import engine
 
 from .jsonval import FormatError
 from .models import Model, PresetLibrary
-from .project import Point, Project, Source, Variant, Venue
+from .project import Point, Project, Source, Variant, VariantSettings, Venue
 
 OUTDOOR_PAD_M = 5.0
 """World-margin added on every side of an outdoor Venue's Run window (m).
@@ -158,6 +175,7 @@ class Result:
     summation: str  # resolved summation policy ("incoherent" for broadband)
     drive_power_w: float  # per-Source drive power actually used (after calibration)
     target_spl_db: float
+    freq_hz: float | None = None  # None = broadband; set on per-band Results (ticket 10)
     stale: bool = False
 
     # ``metrics`` key sets (mirroring engine.run()'s summary dict):
@@ -168,6 +186,25 @@ class Result:
     #   min_db_at_rated_power, coverage_at_rated_power_pct,
     #   headroom_at_worst_seat_db (the last three are None in band mode,
     #   where rated_power_metrics() returns None — ticket 10).
+
+
+@dataclass
+class BandSweepResult:
+    """The output of a band-mode Run of a Variant (ticket 10): per-band Results.
+
+    ``bands`` is parallel to the Variant's ``frequency_bands_hz``, in order.
+    Each Result carries its band in ``freq_hz`` plus its own resolved
+    summation policy and drive power (calibration solves per band, like
+    engine.run_bands()); grid, mask, Models and settings are identical
+    across bands. Judgment call (flagged for review): per-band Result
+    objects inside one container, rather than a bands list on Result —
+    the broadband Result shape stays untouched and every per-band Result
+    remains a complete, self-describing Result (records.py persists each
+    band as its own run record).
+    """
+
+    variant_name: str
+    bands: list[Result]
 
 
 def model_to_engine_preset(model: Model) -> dict[str, object]:
@@ -232,6 +269,7 @@ def _point_spl_db(
     y: float,
     listener_z: float,
     drive_power_w: float,
+    freq_hz: float | None,
     weighting: str,
     air_db_per_m: float,
     summation: str,
@@ -239,12 +277,13 @@ def _point_spl_db(
     """Total SPL at one discrete point (a Receiver), in dB.
 
     Evaluated as a 1x1 grid through the same engine map functions the Run
-    grid uses (speaker_maps + combine_maps at the Run's drive power,
+    grid uses (speaker_maps + combine_maps at the Run's drive power, freq_hz,
     weighting, air absorption and summation), so the physics matches the
     grid computation exactly — a Receiver sitting on a grid point reports
     exactly that grid point's value. The point may lie anywhere (e.g. a
     neighbour's window outside the Venue); it is independent of the Run
-    window.
+    window. In band mode (ticket 10) freq_hz is the band, so the Receiver
+    SPL is per-band like the grid values.
     """
     maps = engine.speaker_maps(
         source_dicts,
@@ -253,7 +292,7 @@ def _point_spl_db(
         np.array([y]),
         listener_z,
         drive_power_w,
-        None,
+        freq_hz,
         weighting,
         air_db_per_m=air_db_per_m,
         summation=summation,
@@ -293,11 +332,6 @@ def _validate_run_inputs(project: Project, variant: Variant) -> None:
     """Mirror engine.validate_config semantics in world coordinates; raises RunError."""
     venue = project.venue
     settings = variant.settings
-    if settings.frequency_bands_hz:
-        raise RunError(
-            "band sweeps are not supported yet (ticket 10) — clear Frequency bands "
-            "for a broadband Run"
-        )
     if not variant.sources:
         raise RunError(f"Variant {variant.name!r} has no Sources to run")
     if settings.grid_step_m is None or settings.grid_step_m <= 0:
@@ -350,10 +384,14 @@ def _check_sources_in_window(
 class EngineInputs:
     """The engine-level inputs shared by a Run and the auto-aim solve.
 
-    Built once per call by _build_engine_inputs() so run_variant() and
-    auto_aim_source() compose the engine identically and cannot drift
-    apart. ``source_dicts`` and ``presets`` are parallel lists in Variant
-    Source order (auto_aim_source() reorders them target-first, see there).
+    Built once per call by _build_engine_inputs() so run_variant(),
+    run_variant_bands() and auto_aim_source() compose the engine identically
+    and cannot drift apart. ``source_dicts`` and ``presets`` are parallel
+    lists in Variant Source order (auto_aim_source() reorders them
+    target-first, see there). The summation policy is NOT part of these
+    inputs: it is resolved per frequency (engine.resolve_summation) by each
+    Run — broadband Runs and auto-aim at freq_hz None, band Runs per band
+    (ticket 10).
     """
 
     source_dicts: list[dict[str, Any]]  # one engine input dict per Source
@@ -361,7 +399,20 @@ class EngineInputs:
     xs: np.ndarray  # Run grid x coordinates (m), world coordinates
     ys: np.ndarray  # Run grid y coordinates (m), world coordinates
     mask: np.ndarray  # Audience polygon mask over the grid
-    summation: str  # resolved summation policy
+
+
+def _resolve_summation(settings: VariantSettings, freq_hz: float | None) -> str:
+    """The Run's summation policy at one frequency; ConfigError -> RunError.
+
+    auto = coherent below engine.COHERENT_LF_HZ (250 Hz) in band mode,
+    incoherent otherwise; explicit coherent requires a band (the Project
+    schema already rejects coherent-without-bands on load/save — ticket 10
+    relies on engine.resolve_summation as the single encoder of the policy).
+    """
+    try:
+        return engine.resolve_summation({"summation": settings.summation}, freq_hz)
+    except engine.ConfigError as e:
+        raise RunError(str(e)) from e
 
 
 def _build_engine_inputs(
@@ -369,11 +420,13 @@ def _build_engine_inputs(
 ) -> EngineInputs:
     """Map the Project schema onto the engine's input dicts and arrays.
 
-    Shared by run_variant() (ticket 04) and auto_aim_source() (ticket 09):
-    the Source -> engine dict mapping, the Run window/grid, the indoor
-    window check, the resolved summation and the Audience mask are built
-    exactly once here so the two call sites cannot drift apart. Raises
-    RunError on any problem (unknown Model, bad window, empty mask).
+    Shared by run_variant() (ticket 04), run_variant_bands() (ticket 10) and
+    auto_aim_source() (ticket 09): the Source -> engine dict mapping, the Run
+    window/grid, the indoor window check and the Audience mask are built
+    exactly once here so the call sites cannot drift apart. The summation
+    policy is resolved per frequency by the callers (_resolve_summation) —
+    band Runs resolve it per band. Raises RunError on any problem (unknown
+    Model, bad window, empty mask).
 
     Naming (GLOSSARY.md, same precedent as Result.source_stats): the engine
     input dicts are named source_dicts — the avoid-list bans "Speaker" in
@@ -407,11 +460,6 @@ def _build_engine_inputs(
     ys = ys + y0
     _check_sources_in_window(variant, venue, x0, y0, x1, y1)
 
-    try:
-        summation = engine.resolve_summation({"summation": settings.summation}, None)
-    except engine.ConfigError as e:
-        raise RunError(str(e)) from e
-
     mask = audience_polygon_mask(xs, ys, project.audience.polygon)
     if not mask.any():
         raise RunError("the Audience polygon covers no grid points")
@@ -421,40 +469,49 @@ def _build_engine_inputs(
         xs=xs,
         ys=ys,
         mask=mask,
-        summation=summation,
     )
 
 
-def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> Result:
-    """Execute one broadband Run of a Variant, in process, writing nothing to disk.
+def _run_at_frequency(
+    project: Project,
+    variant: Variant,
+    inputs: EngineInputs,
+    freq_hz: float | None,
+) -> Result:
+    """One Run of the Variant at a single frequency (None = broadband).
 
-    Composes the engine's lower-level functions (no run()/run_bands(), no
-    outdir). Raises RunError when the Run cannot execute; engine.ConfigError
-    is re-raised as RunError so the page has a single exception type.
+    The shared per-frequency composition (ticket 10): everything from the
+    calibration solve through the Result, with freq_hz threaded into every
+    engine call and the summation policy resolved at this frequency. Grid,
+    mask, Models and settings come from ``inputs`` (built once per Run), so
+    a band sweep loops its bands through this exact composition — the same
+    calls run_variant() makes for broadband. Rated-power figures are None in
+    band mode (rated_power_metrics() returns None — per-band max SPL is not
+    modeled, WI-11); the Receiver SPL and cap check are per-band like the
+    grid values.
     """
-    _validate_run_inputs(project, variant)
     settings = variant.settings
     venue = project.venue
-    inputs = _build_engine_inputs(project, variant, library)
     source_dicts = inputs.source_dicts
     presets = inputs.presets
     xs, ys = inputs.xs, inputs.ys
     mask = inputs.mask
-    summation = inputs.summation
+    summation = _resolve_summation(settings, freq_hz)
 
     listener_z = venue.ear_height_m
     weighting = settings.weighting
     air = settings.air_absorption_db_per_m
     if settings.calibrate_avg_db is not None:
         # one exact solve at the stored Aim (Runs never auto-aim, so no
-        # provisional solve is needed — see module docstring)
+        # provisional solve is needed — see module docstring); per band in
+        # band mode, like engine.run_bands() -> run() per band
         drive_power_w = engine.solve_power_for_avg_db(
             source_dicts,
             presets,
             xs,
             ys,
             listener_z,
-            None,
+            freq_hz,
             weighting,
             settings.calibrate_avg_db,
             mask=mask,
@@ -471,7 +528,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         ys,
         listener_z,
         drive_power_w,
-        None,
+        freq_hz,
         weighting,
         air_db_per_m=air,
         summation=summation,
@@ -491,7 +548,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         xs,
         ys,
         listener_z,
-        None,
+        freq_hz,
         weighting,
         target,
         mask=mask,
@@ -518,7 +575,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         ys,
         listener_z,
         drive_power_w,
-        None,
+        freq_hz,
         weighting,
     )
     receivers = []
@@ -530,6 +587,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
             receiver.y,
             listener_z,
             drive_power_w,
+            freq_hz,
             weighting,
             air,
             summation,
@@ -558,6 +616,58 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
         summation=summation,
         drive_power_w=drive_power_w,
         target_spl_db=target,
+        freq_hz=freq_hz,
+    )
+
+
+def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> Result:
+    """Execute one broadband Run of a Variant, in process, writing nothing to disk.
+
+    Composes the engine's lower-level functions (no run()/run_bands(), no
+    outdir) through _run_at_frequency at freq_hz None. A Variant with
+    frequency_bands_hz set is refused with a pointer to run_variant_bands()
+    (judgment call, flagged in the module docstring: run_variant keeps its
+    -> Result contract so the mypy gate over all existing broadband call
+    sites stays green). Raises RunError when the Run cannot execute;
+    engine.ConfigError is re-raised as RunError so the page has a single
+    exception type.
+    """
+    if variant.settings.frequency_bands_hz:
+        raise RunError(
+            f"Variant {variant.name!r} has frequency bands set — use run_variant_bands() "
+            "for a band-mode Run (one Result per band)"
+        )
+    _validate_run_inputs(project, variant)
+    inputs = _build_engine_inputs(project, variant, library)
+    return _run_at_frequency(project, variant, inputs, None)
+
+
+def run_variant_bands(
+    project: Project, variant: Variant, library: PresetLibrary
+) -> BandSweepResult:
+    """Execute a band-mode Run of a Variant: one Result per frequency band.
+
+    Loops the Variant's frequency_bands_hz through the SAME per-frequency
+    composition run_variant() uses (_run_at_frequency), with freq_hz set per
+    band — grid, mask, Models and settings identical across bands; summation
+    resolved per band via engine.resolve_summation (auto = coherent below
+    250 Hz in band mode, incoherent otherwise; explicit coherent requires a
+    band); calibration solves per band, like engine.run_bands(). Parity-
+    tested against engine.run_bands() on equivalent configs (tests/). The
+    engine's run_bands() itself is never called (CLI entry point). Raises
+    RunError when the Variant has no bands or the Run cannot execute.
+    """
+    bands = variant.settings.frequency_bands_hz
+    if not bands:
+        raise RunError(
+            f"Variant {variant.name!r} has no frequency bands — use run_variant() "
+            "for a broadband Run"
+        )
+    _validate_run_inputs(project, variant)
+    inputs = _build_engine_inputs(project, variant, library)
+    return BandSweepResult(
+        variant_name=variant.name,
+        bands=[_run_at_frequency(project, variant, inputs, float(f)) for f in bands],
     )
 
 
@@ -588,10 +698,17 @@ def auto_aim_source(
     - The sweep range comes from the Variant's stored auto_aim settings
       (pitch_min_deg/pitch_max_deg/pitch_step_deg) — the settings form
       already edits them (wired up here; ticket 04 had deferred this).
-    - Broadband only: a Variant with frequency_bands_hz set is refused like
-      a Run (band sweeps are ticket 10). Line Array auto-aim is deferred to
-      the pinned 07/08 effort.
+    - Broadband only (judgment call, ticket 10, flagged for review): a
+      Variant with frequency_bands_hz set is still refused — auto-aim solves
+      one broadband pitch per Source and a per-band aim policy is undecided;
+      band sweeps themselves run through run_variant_bands(). Line Array
+      auto-aim is deferred to the pinned 07/08 effort.
     """
+    if variant.settings.frequency_bands_hz:
+        raise RunError(
+            "auto-aim is broadband only — band sweeps are not supported for auto-aim "
+            "(ticket 10); clear Frequency bands to auto-aim"
+        )
     _validate_run_inputs(project, variant)
     if source.type != "point":
         raise RunError(
@@ -603,6 +720,7 @@ def auto_aim_source(
     settings = variant.settings
     venue = project.venue
     inputs = _build_engine_inputs(project, variant, library)
+    summation = _resolve_summation(settings, None)  # broadband (bands refused above)
 
     # target FIRST (see docstring): the engine solves the input dicts in
     # list order, so the target is solved against the others at their
@@ -632,7 +750,7 @@ def auto_aim_source(
         quiet=True,  # app code never prints (AGENTS.md logging standard)
         mask=inputs.mask,
         air_db_per_m=settings.air_absorption_db_per_m,
-        summation=inputs.summation,
+        summation=summation,
     )
     # the engine solved the target first (list order); write back ONLY its pitch
     source.aim.pitch_deg = float(source_dicts[0]["pitch_deg"])

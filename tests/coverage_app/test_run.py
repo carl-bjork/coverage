@@ -19,6 +19,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from helpers import METRIC_KEYS, SOURCE_STAT_KEYS, engine_run_config
 
 import engine
 from coverage_app.models import (
@@ -52,37 +53,6 @@ from coverage_app.run import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRESETS_DIR = REPO_ROOT / "presets"
 
-METRIC_KEYS = (
-    "min_db",
-    "max_db",
-    "avg_db",
-    "mean_of_db",
-    "uniformity_db",
-    "std_db",
-    "within_pm3db_pct",
-    "within_pm6db_pct",
-    "coverage_pct",
-    "n_points",
-    "grid_points",
-    # WI-09 / spec-08 decision keys, composed by engine.run() exactly like the adapter
-    "power_for_worst_seat_target_w",
-    "min_db_at_rated_power",
-    "coverage_at_rated_power_pct",
-    "headroom_at_worst_seat_db",
-)
-
-SOURCE_STAT_KEYS = (
-    "pitch_deg",
-    "driven_spl_1m_db",
-    "max_spl_1m_db",
-    "headroom_db",
-    "spl_min_audience_db",
-    "spl_max_audience_db",
-    "max_spl_at_farthest_point_db",
-)
-"""Per-Source stat keys (GLOSSARY vocabulary; mirrors engine.per_speaker_stats(),
-which keeps its pre-glossary name under the engine.py exception)."""
-
 
 @pytest.fixture
 def library() -> PresetLibrary:
@@ -104,54 +74,16 @@ def _source(name: str, model: str, x: float, y: float, z: float = 6.0) -> Source
     )
 
 
-def _engine_config(project: Project, variant: Variant) -> dict:
-    """The engine.run() config equivalent to the adapter's mapping of a rect Venue."""
-    venue = project.venue
-    xs = [p.x for p in venue.polygon]
-    ys = [p.y for p in venue.polygon]
-    settings = variant.settings
-    return {
-        "room": {
-            "length": max(xs) - min(xs),
-            "width": max(ys) - min(ys),
-            "height": venue.height_m,
-        },
-        "listener_height": venue.ear_height_m,
-        "grid_step": settings.grid_step_m,
-        "target_spl_db": settings.target_spl_db,
-        "weighting": settings.weighting,
-        "summation": settings.summation,
-        "amp_power_w": settings.power_w,
-        "air_absorption_db_per_m": settings.air_absorption_db_per_m,
-        "audience_area": {
-            "x": [
-                min(p.x for p in project.audience.polygon),
-                max(p.x for p in project.audience.polygon),
-            ],
-            "y": [
-                min(p.y for p in project.audience.polygon),
-                max(p.y for p in project.audience.polygon),
-            ],
-        },
-        "speakers": [
-            {
-                "name": s.name,
-                "model": s.model,
-                "position": [s.position.x, s.position.y, s.position.z],
-                "yaw_deg": s.aim.yaw_deg,
-                "pitch_deg": s.aim.pitch_deg,
-            }
-            for s in variant.sources
-        ],
-    }
-
-
 def _assert_matches_engine_run(project: Project, variant: Variant, library: PresetLibrary) -> None:
     """The adapter Result must reproduce engine.run() metrics exactly (rect Venue)."""
     result = run_variant(project, variant, library)
     with tempfile.TemporaryDirectory() as outdir:
         summary = engine.run(
-            _engine_config(project, variant), outdir, auto_aim=False, make_png=False, quiet=True
+            engine_run_config(project, variant),
+            outdir,
+            auto_aim=False,
+            make_png=False,
+            quiet=True,
         )
     expected = summary["metrics"]
     for key in METRIC_KEYS:
@@ -369,9 +301,12 @@ def test_model_to_engine_preset_copies_every_field() -> None:
 
 
 def test_band_sweep_settings_are_refused(library: PresetLibrary) -> None:
+    """run_variant keeps its broadband contract; band Runs go through
+    run_variant_bands() (ticket 10 — band-mode behavior is pinned in
+    test_bands.py)."""
     project = _project_with_sources(_source("Main", "C5215-W MKIII", 10.0, 7.5))
     project.variants[0].settings.frequency_bands_hz = [125.0, 250.0]
-    with pytest.raises(RunError, match="ticket 10"):
+    with pytest.raises(RunError, match="run_variant_bands"):
         run_variant(project, project.variants[0], library)
 
 

@@ -19,6 +19,12 @@ lives in the Preset library card above the floor-plan editor — app-level
 state, rendered even with no Project open. Every preset edit reloads the
 library from disk and re-runs the selected Variant, so Runs referencing an
 edited Model reflect the new values.
+
+Band sweeps (ticket 10): a Variant with Frequency bands set runs in band
+mode — one Result per band via run_variant_bands(); the Run card shows a
+band selector above the heatmap (display-only switch between the per-band
+Results), per-band metrics with headroom n/a, and per-band Receiver checks.
+Simulate writes one run record per band. Broadband Variants are unchanged.
 """
 
 from __future__ import annotations
@@ -70,7 +76,7 @@ from .project import (
     unresolved_model_names,
 )
 from .records import RunRecord, list_run_records, write_run_record
-from .run import Result, RunError, auto_aim_source, run_variant
+from .run import Result, RunError, auto_aim_source, run_variant, run_variant_bands
 
 log = logging.getLogger(__name__)
 
@@ -166,9 +172,14 @@ class ProjectPage:
         self._preset_error: str | None = None
         # Run state (ticket 04): one ephemeral in-memory Result for the selected
         # Variant; persisted run records (ticket 06) live in results/ next to
-        # the Project file and are listed in the Run card.
+        # the Project file and are listed in the Run card. Band-mode Runs
+        # (ticket 10) hold all per-band Results in _band_results; _result is
+        # always the currently DISPLAYED Result (the selected band's Result
+        # in band mode), so every consumer of _result works unchanged.
         self._result: Result | None = None
         self._result_variant: Variant | None = None
+        self._band_results: list[Result] | None = None  # per-band Results, None = broadband
+        self._band_index: int = 0  # the displayed band (index into _band_results)
         self._run_error: str | None = None  # last Run failure message (shown in the status)
         self._last_auto_error: str | None = None  # dedupe identical auto re-sim failures
         self._run_container: ui.column | None = None
@@ -659,7 +670,8 @@ class ProjectPage:
         except FormatError as ex:
             ui.notify(str(ex), type="negative")
             return None
-        # band sweeps themselves are refused by the Run (ticket 10)
+        # setting the bands switches the Run between broadband and band mode
+        # (ticket 10); the re-Run below picks the matching adapter entry point
         return self._auto_resim()
 
     # -- Run / Result (ticket 04) ------------------------------------------------
@@ -747,11 +759,28 @@ class ProjectPage:
         self._set_run_status("Simulating…")
         await asyncio.sleep(0)  # let the label render before the blocking compute
         try:
-            result = run_variant(project, variant, self._library)
+            if variant.settings.frequency_bands_hz:
+                # band-mode Run (ticket 10): one Result per band; the page
+                # displays the selected band (kept across re-Runs, clamped)
+                sweep = run_variant_bands(project, variant, self._library)
+                self._band_results = sweep.bands
+                self._band_index = min(self._band_index, len(sweep.bands) - 1)
+                self._result = sweep.bands[self._band_index]
+            else:
+                self._band_results = None
+                self._band_index = 0
+                self._result = run_variant(project, variant, self._library)
         except RunError as e:
             self._run_error = str(e)
-            if self._result is not None:
-                self._result.stale = True
+            # the previous Result(s) are kept but marked stale — in band mode
+            # ALL bands belong to the failed Run, not just the displayed one
+            stale_results = (
+                self._band_results
+                if self._band_results is not None
+                else ([self._result] if self._result is not None else [])
+            )
+            for stale_result in stale_results:
+                stale_result.stale = True
             # notify on every manual failure; auto re-sims dedupe identical
             # consecutive failures so typing an invalid value does not spam
             if manual or str(e) != self._last_auto_error:
@@ -760,22 +789,25 @@ class ProjectPage:
                 self._last_auto_error = str(e)
             self._render_run()
             return
-        self._result = result
         self._result_variant = variant
         self._run_error = None
         self._last_auto_error = None
         if manual:
-            self._record_run(project, variant, result)
+            assert self._result is not None  # set above on the success path
+            results = self._band_results if self._band_results is not None else [self._result]
+            self._record_run(project, variant, results)
         self._render_run()
 
-    def _record_run(self, project: Project, variant: Variant, result: Result) -> None:
-        """Simulate button (manual Run): persist the run record (ticket 06).
+    def _record_run(self, project: Project, variant: Variant, results: list[Result]) -> None:
+        """Simulate button (manual Run): persist the run record(s) (ticket 06).
 
         Automatic re-simulations never reach this — they stay ephemeral
         (spec ticket 12). Judgment call (flagged for review): an unsaved
         Project has no Project file for results/ to sit next to, so the fresh
         Run still executes and displays as an ephemeral Result, but no record
-        is written and the user is told to save first.
+        is written and the user is told to save first. Band-mode Runs (ticket
+        10) write ONE record per band (records.py judgment call): each band
+        Result is a complete Result with its own artifacts.
         """
         if self._path is None:
             ui.notify(
@@ -784,12 +816,21 @@ class ProjectPage:
                 type="warning",
             )
             return
-        try:
-            record = write_run_record(project, variant, result, self._path, self._library)
-        except FormatError as e:
-            ui.notify(f"Run record could not be written: {e}", type="negative")
-            return
-        ui.notify(f"Run record saved: {record.dir_name}", type="positive")
+        dir_names = []
+        for result in results:
+            try:
+                record = write_run_record(project, variant, result, self._path, self._library)
+            except FormatError as e:
+                ui.notify(f"Run record could not be written: {e}", type="negative")
+                return
+            dir_names.append(record.dir_name)
+        if len(dir_names) == 1:
+            ui.notify(f"Run record saved: {dir_names[0]}", type="positive")
+        else:
+            ui.notify(
+                f"Run records saved: {len(dir_names)} (one per frequency band)",
+                type="positive",
+            )
 
     def _set_run_status(self, text: str) -> None:
         if self._run_status is not None:
@@ -805,6 +846,8 @@ class ProjectPage:
         if self._result is not None and self._result_variant is not self._canvas_variant:
             self._result = None
             self._result_variant = None
+            self._band_results = None
+            self._band_index = 0
             self._run_error = None
         self._run_container.clear()
         self._heatmap = None
@@ -835,14 +878,21 @@ class ProjectPage:
                 elif self._result is None:
                     self._run_status.text = "No Result yet — press Simulate or edit the design."
                 else:
+                    band_text = (
+                        ""
+                        if self._result.freq_hz is None
+                        else f", band {self._result.freq_hz:g} Hz"
+                    )
                     self._run_status.text = (
                         f"Up to date — {self._result.variant_name} "
-                        f"(ephemeral Result, {self._result.summation} summation, "
+                        f"(ephemeral Result{band_text}, {self._result.summation} summation, "
                         f"{self._result.drive_power_w:.1f} W per Source)"
                     )
                 if self._result is None:
                     return
                 result = self._result
+                if self._band_results is not None:
+                    self._render_band_selector()
                 self._heatmap = (
                     ui.plotly(self._build_figure(result))
                     .classes("w-full" + (" opacity-40" if result.stale else ""))
@@ -852,6 +902,42 @@ class ProjectPage:
                 self._render_audience_metrics(result)
                 self._render_receiver_results(result)
                 self._render_cap_check(result)
+
+    def _render_band_selector(self) -> None:
+        """The band selector of a band-mode Run (ticket 10): one option per band.
+
+        Judgment call (flagged for review): a dense ui.select on the Run card,
+        directly above the heatmap — consistent with the page's other
+        selectors (the Variant selector uses the same widget/mark style).
+        Switching bands is display-only: it re-renders the Run card from the
+        already-computed per-band Results, no re-Run. Per-band headroom is
+        n/a (rated_power_metrics returns None in band mode) — the caption
+        says so instead of computing a broadband headroom for a band.
+        """
+        bands = self._band_results
+        assert bands is not None
+        # dict options map value -> label (NiceGUI convention, like
+        # WEIGHTING_OPTIONS): the band index is the value, the frequency the
+        # label; e.value on change is the index
+        options = {i: f"{band.freq_hz:g} Hz" for i, band in enumerate(bands)}
+        ui.select(
+            options,
+            label="Frequency band",
+            value=self._band_index,
+            on_change=lambda e: self._select_band(int(e.value)),
+        ).props("dense").mark("run-band-select")
+        ui.label(
+            "per-band Results — headroom n/a in band mode (per-band max SPL not modeled)"
+        ).classes("text-caption")
+
+    def _select_band(self, index: int) -> None:
+        """Band selector change: display another band's Result (no re-Run)."""
+        bands = self._band_results
+        if bands is None or not 0 <= index < len(bands):
+            return
+        self._band_index = index
+        self._result = bands[index]
+        self._render_run()
 
     # -- Run records (ticket 06) --------------------------------------------------
 
@@ -896,7 +982,8 @@ class ProjectPage:
         with ui.column().classes("w-full").mark(f"run-record-{index}"):
             with ui.row().classes("items-center"):
                 ui.label(f"{record.timestamp[:19].replace('T', ' ')} UTC").classes("text-caption")
-                ui.label(record.variant_name).mark(f"run-record-variant-{index}")
+                band_text = "" if record.freq_hz is None else f" · {record.freq_hz:g} Hz band"
+                ui.label(f"{record.variant_name}{band_text}").mark(f"run-record-variant-{index}")
             with ui.grid(columns=4).classes("w-full"):
                 for label, key, fmt in self.AUDIENCE_METRICS:
                     value = record.metrics.get(key)
@@ -1054,8 +1141,13 @@ class ProjectPage:
             "layout": {
                 "title": {
                     "text": (
-                        f"{result.variant_name} — broadband coverage at "
-                        f"{project.venue.ear_height_m:g} m ear height"
+                        f"{result.variant_name} — "
+                        + (
+                            "broadband coverage"
+                            if result.freq_hz is None
+                            else f"coverage in the {result.freq_hz:g} Hz band"
+                        )
+                        + f" at {project.venue.ear_height_m:g} m ear height"
                     )
                 },
                 "xaxis": {"title": {"text": "x (m)"}},

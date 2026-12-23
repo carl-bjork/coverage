@@ -222,21 +222,33 @@ async def test_auto_aim_failure_notifies_and_keeps_aim(
     source = _first_source(project_page)
     pitch_before = source.aim.pitch_deg
 
+    # put the Variant into band mode (ticket 10: band Runs are supported
+    # now; auto-aim still refuses band Variants — the refusal under test)
     set_value(user.find("Frequency bands"), "63, 125")
-    await wait_until(lambda: any("Run failed" in m for m in user.notify.messages))
+    await wait_until(
+        lambda: project_page.result is not None and project_page.result.freq_hz is not None
+    )
     result_before = project_page.result
     assert result_before is not None
 
     # count Run executions from here on: a failed auto-aim must not re-run
+    # (band mode re-runs through run_variant_bands, so count both entry points)
     runs = 0
     real_run_variant = main_module.run_variant
+    real_run_variant_bands = main_module.run_variant_bands
 
     def counting_run_variant(*args, **kwargs):  # type: ignore[no-untyped-def]
         nonlocal runs
         runs += 1
         return real_run_variant(*args, **kwargs)
 
+    def counting_run_variant_bands(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal runs
+        runs += 1
+        return real_run_variant_bands(*args, **kwargs)
+
     monkeypatch.setattr(main_module, "run_variant", counting_run_variant)
+    monkeypatch.setattr(main_module, "run_variant_bands", counting_run_variant_bands)
 
     user.find(marker="fp-auto-aim-0").click()
 

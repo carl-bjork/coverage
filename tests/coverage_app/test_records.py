@@ -34,7 +34,7 @@ from coverage_app.records import (
     results_dir,
     write_run_record,
 )
-from coverage_app.run import Result, run_variant
+from coverage_app.run import Result, run_variant, run_variant_bands
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRESETS_DIR = REPO_ROOT / "presets"
@@ -378,3 +378,94 @@ def _run_dir_entries(out_root: Path) -> list[str]:
         entries.append(run_dir.name)
         entries.extend(f"{run_dir.name}/{child.name}" for child in sorted(run_dir.iterdir()))
     return entries
+
+
+# ---------------------------------------------------------------------------
+# Band-mode records (ticket 10): one record per band
+# ---------------------------------------------------------------------------
+
+
+def _band_project() -> Project:
+    project = _project()
+    project.variants[0].settings.frequency_bands_hz = [63.0, 125.0]
+    return project
+
+
+def test_band_results_write_one_band_suffixed_record_per_band(
+    tmp_path: Path, library: PresetLibrary
+) -> None:
+    """Judgment call (ticket 10): Simulate on a band Variant writes one run
+    record per band; each record carries its band in the directory name, the
+    inputs snapshot, metrics.json and the index entry."""
+    project = _band_project()
+    path = tmp_path / "hall.json"
+    save_project(project, path, model_names=library.names)
+    variant = project.variants[0]
+    sweep = run_variant_bands(project, variant, library)
+    now = datetime(2026, 12, 21, 10, 0, tzinfo=UTC)
+
+    records = [
+        write_run_record(project, variant, band, path, library, now=now) for band in sweep.bands
+    ]
+    assert [record.dir_name for record in records] == [
+        "20261221-100000-variant-a-63hz",
+        "20261221-100000-variant-a-125hz",
+    ]
+    assert [record.freq_hz for record in records] == [63.0, 125.0]
+
+    for record, band in zip(records, sweep.bands, strict=True):
+        run_dir = results_dir(path) / record.dir_name
+        for name in ("inputs.json", "metrics.json", "metrics.csv", "coverage.csv", "coverage.png"):
+            assert (run_dir / name).is_file(), f"missing artifact {name}"
+        inputs = load_json_file(run_dir / "inputs.json")
+        assert inputs["run"]["freq_hz"] == pytest.approx(band.freq_hz)
+        assert inputs["run"]["summation"] == band.summation
+        metrics_doc = load_json_file(run_dir / "metrics.json")
+        assert metrics_doc["freq_hz"] == pytest.approx(band.freq_hz)
+        assert metrics_doc["metrics"]["headroom_at_worst_seat_db"] is None  # n/a in band mode
+
+    # the index lists every band record with its frequency
+    listed = list_run_records(path)
+    assert [record.freq_hz for record in listed] == [63.0, 125.0]
+    assert [record.dir_name for record in listed] == [record.dir_name for record in records]
+
+
+def test_band_record_inputs_snapshot_reproduces_the_band_run(
+    tmp_path: Path, library: PresetLibrary
+) -> None:
+    """Spec ticket 09 determinism holds per band: the snapshot re-runs to the
+    same per-band Metrics."""
+    project = _band_project()
+    path = tmp_path / "hall.json"
+    save_project(project, path, model_names=library.names)
+    variant = project.variants[0]
+    sweep = run_variant_bands(project, variant, library)
+    record = write_run_record(project, variant, sweep.bands[0], path, library)
+    doc = load_json_file(results_dir(path) / record.dir_name / "inputs.json")
+
+    snapshot_project = project_from_dict(doc["project"])
+    snapshot_library = PresetLibrary(
+        {name: model_from_dict(m) for name, m in doc["models"].items()}
+    )
+    snap_variant = next(v for v in snapshot_project.variants if v.name == doc["variant"])
+    rerun = run_variant_bands(snapshot_project, snap_variant, snapshot_library)
+    assert rerun.bands[0].metrics == sweep.bands[0].metrics
+    assert (rerun.bands[0].spl_db == sweep.bands[0].spl_db).all()
+
+
+def test_index_entries_without_freq_hz_still_parse(
+    saved: tuple[Project, Path, Result], library: PresetLibrary
+) -> None:
+    """Backward compatibility: index.json written before band records existed
+    (no freq_hz key) still lists, meaning broadband (None)."""
+    project, path, result = saved
+    write_run_record(project, project.variants[0], result, path, library)
+    index_path = results_dir(path) / "index.json"
+    doc = json.loads(index_path.read_text(encoding="utf-8"))
+    for run in doc["runs"]:
+        del run["freq_hz"]
+    index_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    records = list_run_records(path)
+    assert len(records) == 1
+    assert records[0].freq_hz is None
