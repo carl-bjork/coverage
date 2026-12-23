@@ -233,6 +233,33 @@ class BandSweepResult:
     bands: list[Result]
 
 
+def band_index_for_frequency(bands: list[Result], freq_hz: float | None) -> int:
+    """The Band to display for a selected frequency (ticket 10, review fix 3).
+
+    Callers (the editor page, the Compare tab) keep their band selection by
+    FREQUENCY, not list position, so editing the band list cannot silently
+    change the displayed band. Fallback (judgment call, flagged for review):
+    when the selected frequency no longer exists in the list, the nearest Band
+    by absolute frequency difference wins (ties toward the lower frequency);
+    with no prior selection, the first Band. Lives here next to Result so every
+    consumer of per-band Results shares one selection semantic.
+    """
+    if not bands:
+        raise ValueError("no Bands to select from")
+    if freq_hz is None:
+        return 0
+    for i, band in enumerate(bands):
+        if band.freq_hz == freq_hz:
+            return i
+
+    def distance(i: int) -> tuple[float, float]:
+        band_freq = bands[i].freq_hz
+        assert band_freq is not None  # per-band Results always carry their Band
+        return (abs(band_freq - freq_hz), band_freq)
+
+    return min(range(len(bands)), key=distance)
+
+
 def model_to_engine_preset(model: Model) -> dict[str, object]:
     """Map a Model to the engine's preset dict shape (field-by-field copy)."""
     return {

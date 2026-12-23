@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from nicegui.testing.user import User
 from nicegui.testing.user_interaction import UserInteraction
@@ -26,6 +27,7 @@ from nicegui.testing.user_interaction import UserInteraction
 from coverage_app.main import ProjectPage
 from coverage_app.models import default_model, save_model
 from coverage_app.project import Project, Variant
+from coverage_app.run import Result
 
 
 def write_seed_model(directory: Path, name: str = "TestBox") -> None:
@@ -201,6 +203,39 @@ SOURCE_STAT_KEYS = (
 """Per-Source stat keys (GLOSSARY vocabulary; mirrors engine.per_speaker_stats(),
 which keeps its pre-glossary name under the engine.py exception). Values may
 be None in band mode (headroom fields, ticket 10)."""
+
+
+def make_stub_result(
+    variant_name: str = "V",
+    *,
+    xs: list[float] | None = None,
+    ys: list[float] | None = None,
+    spl_db: list[list[float]] | None = None,
+    metrics: dict[str, Any] | None = None,
+    target_spl_db: float = 85.0,
+    freq_hz: float | None = None,
+) -> Result:
+    """A minimal in-memory Result for compare-logic tests (no engine Run).
+
+    Defaults: a 2x2 grid at 80..83 dB; ``metrics`` always carries the two keys
+    the small-multiple title reads (coverage_pct, avg_db) plus any overrides.
+    Shared by the compare unit tests and the compare UI tests that monkeypatch
+    the Run adapters with crafted Metric values.
+    """
+    return Result(
+        variant_name=variant_name,
+        xs=np.array(xs if xs is not None else [0.0, 1.0]),
+        ys=np.array(ys if ys is not None else [0.0, 1.0]),
+        spl_db=np.array(spl_db if spl_db is not None else [[80.0, 81.0], [82.0, 83.0]]),
+        metrics={"coverage_pct": 50.0, "avg_db": 82.0, **(metrics or {})},
+        source_stats=[],
+        receivers=[],
+        cap_check=None,
+        summation="incoherent",
+        drive_power_w=1.0,
+        target_spl_db=target_spl_db,
+        freq_hz=freq_hz,
+    )
 
 
 @pytest.fixture

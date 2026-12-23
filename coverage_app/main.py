@@ -25,6 +25,14 @@ mode — one Result per band via run_variant_bands(); the Run card shows a
 band selector above the heatmap (display-only switch between the per-band
 Results), per-band metrics with headroom n/a, and per-band Receiver checks.
 Simulate writes one run record per band. Broadband Variants are unchanged.
+
+Compare tab (ticket 12): the Project page has two tabs — "Editor" (everything
+above: preset library, hybrid editor, Run card, forms) and "Compare" (the
+Variant comparison view of spec ticket 13, implemented in compare.py). Both
+work on the same Project Variants. The page funnels Project changes into the
+Compare tab: structural edits/open/new via _render_editor -> sync_project(),
+Run-input edits via _auto_resim -> mark_results_stale(), color-range edits via
+_refresh_heatmap_colors -> render() (the shared color scale follows).
 """
 
 from __future__ import annotations
@@ -41,6 +49,7 @@ from nicegui import ui
 from nicegui.elements.mixins.value_element import ValueElement
 from nicegui.events import ValueChangeEventArguments
 
+from .compare import CompareTab
 from .editor import FloorPlanEditor
 from .file_dialog import FileBrowserDialog
 from .jsonval import FormatError
@@ -80,6 +89,7 @@ from .run import (
     Result,
     RunError,
     auto_aim_source,
+    band_index_for_frequency,
     format_band_label,
     is_band_variant,
     run_variant,
@@ -125,31 +135,6 @@ def parse_frequency_bands(text: str) -> list[float] | None:
 def format_frequency_bands(bands: list[float] | None) -> str:
     """Inverse of parse_frequency_bands for display in the settings form."""
     return "" if bands is None else ", ".join(f"{band:g}" for band in bands)
-
-
-def band_index_for_frequency(bands: list[Result], freq_hz: float | None) -> int:
-    """The Band to display for a selected frequency (ticket 10, review fix 3).
-
-    The page keeps its band selection by FREQUENCY, not list position, so
-    editing the band list cannot silently change the displayed band. Fallback
-    (judgment call, flagged for review): when the selected frequency no longer
-    exists in the list, the nearest Band by absolute frequency difference wins
-    (ties toward the lower frequency); with no prior selection, the first Band.
-    """
-    if not bands:
-        raise ValueError("no Bands to select from")
-    if freq_hz is None:
-        return 0
-    for i, band in enumerate(bands):
-        if band.freq_hz == freq_hz:
-            return i
-
-    def distance(i: int) -> tuple[float, float]:
-        band_freq = bands[i].freq_hz
-        assert band_freq is not None  # per-band Results always carry their Band
-        return (abs(band_freq - freq_hz), band_freq)
-
-    return min(range(len(bands)), key=distance)
 
 
 def parse_band_max_spl(text: str) -> dict[str, float] | None:
@@ -233,6 +218,14 @@ class ProjectPage:
         # Run-card Receiver table name labels by Receiver index, so a rename
         # (not a Run input) can follow into the table without a re-simulation
         self._receiver_name_labels: dict[int, ui.label] = {}
+        # The Compare tab (ticket 12, spec 13): own state, same Project
+        # Variants; the page funnels Project changes into it (see module
+        # docstring). Created here (no UI yet), attached to its container in
+        # build().
+        self._compare = CompareTab(
+            get_project=lambda: self._project,
+            get_library=lambda: self._library,
+        )
 
     @property
     def project(self) -> Project | None:
@@ -254,17 +247,37 @@ class ProjectPage:
             ui.button("Save", on_click=self._save).mark("toolbar-save")
             ui.button("Save As…", on_click=self._save_as)
         self._path_label = ui.label("").classes("text-caption")
-        self._library_container = ui.column().classes("w-full")
-        self._floorplan_container = ui.column().classes("w-full")
-        self._run_container = ui.column().classes("w-full")
-        self._form_container = ui.column().classes("w-full")
+        # Project page tabs (ticket 12): the Editor tab (preset library, hybrid
+        # editor, Run card, forms) and the Compare tab (spec 13) work on the
+        # same Project Variants. Tab panels hide client-side only (Quasar),
+        # so both element trees stay alive server-side and re-render
+        # independently.
+        with ui.tabs(on_change=self._on_tab_change).classes("w-full").mark("page-tabs") as tabs:
+            editor_tab = ui.tab("editor", label="Editor").mark("page-tab-editor")
+            compare_tab = ui.tab("compare", label="Compare").mark("page-tab-compare")
+        with ui.tab_panels(tabs, value=editor_tab).classes("w-full"):
+            with ui.tab_panel(editor_tab):
+                self._library_container = ui.column().classes("w-full")
+                self._floorplan_container = ui.column().classes("w-full")
+                self._run_container = ui.column().classes("w-full")
+                self._form_container = ui.column().classes("w-full")
+            with ui.tab_panel(compare_tab):
+                self._compare_container = ui.column().classes("w-full")
         # Dialogs are parented here, not in the card that opened them: the
         # library card is cleared on every re-render, which would delete a
         # dialog parented inside it (double-delete on close).
         self._dialog_layer = ui.column()
         self._update_path_label()
+        self._compare.build(self._compare_container)
         self._render_library()
         self._render_editor()
+
+    def _on_tab_change(self, e: ValueChangeEventArguments) -> None:
+        """Tab switch: re-render the Compare tab from current Project state (its
+        content is kept alive server-side while the Editor tab is active, so
+        labels like Variant names could otherwise lag behind form edits)."""
+        if e.value == "compare":
+            self._compare.render()
 
     def _update_path_label(self) -> None:
         self._path_label.text = f"File: {self._path}" if self._path else "File: (unsaved)"
@@ -274,6 +287,7 @@ class ProjectPage:
         self._render_forms()
         self._render_floorplan()
         self._render_run()
+        self._compare.sync_project()
 
     def _refresh_forms(self) -> None:
         """Rebuild only the form widgets (called by the editor after discrete commits)."""
@@ -766,6 +780,8 @@ class ProjectPage:
         renders, then computes synchronously — the blocked event loop means Runs
         cannot overlap by construction. Returns None when there is nothing to run.
         """
+        # a Run-input edit invalidates the Compare tab's Results too
+        self._compare.mark_results_stale()
         if self._project is None or self._canvas_variant is None:
             return None
         return self._run_selected_variant()
@@ -1231,6 +1247,9 @@ class ProjectPage:
         """Color-range edit: re-render the heatmap scale from the existing Result (no re-Run)."""
         if self._result is not None and self._heatmap is not None:
             self._heatmap.update_figure(self._build_figure(self._result))
+        # the Compare tab's shared color scale follows the edited color range
+        # (display-only: color range is not a Run input, nothing goes stale)
+        self._compare.render()
 
     # -- Preset library (ticket 11) ---------------------------------------------
 
