@@ -78,6 +78,7 @@ Aim, Run, Result, Metric.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -233,31 +234,46 @@ class BandSweepResult:
     bands: list[Result]
 
 
+def band_index_for_freqs(freqs: Sequence[float], selected: float | None) -> int:
+    """The index of the Band to display for a selected frequency, over raw
+    frequencies (ticket 10, review fix 3; single owner of the by-frequency Band
+    selection semantic — band_index_for_frequency() delegates to it for
+    per-band Results, the Compare tab for the selector options built from
+    Variant settings).
+
+    Exact match wins; when the selected frequency no longer exists, the nearest
+    Band by absolute frequency difference wins (ties toward the lower
+    frequency — judgment call, flagged for review); with no prior selection
+    (None), the first Band. Raises ValueError when ``freqs`` is empty.
+    """
+    if not freqs:
+        raise ValueError("no Bands to select from")
+    if selected is None:
+        return 0
+    for i, freq in enumerate(freqs):
+        if freq == selected:
+            return i
+    return min(range(len(freqs)), key=lambda i: (abs(freqs[i] - selected), freqs[i]))
+
+
 def band_index_for_frequency(bands: list[Result], freq_hz: float | None) -> int:
     """The Band to display for a selected frequency (ticket 10, review fix 3).
 
     Callers (the editor page, the Compare tab) keep their band selection by
     FREQUENCY, not list position, so editing the band list cannot silently
-    change the displayed band. Fallback (judgment call, flagged for review):
-    when the selected frequency no longer exists in the list, the nearest Band
-    by absolute frequency difference wins (ties toward the lower frequency);
-    with no prior selection, the first Band. Lives here next to Result so every
-    consumer of per-band Results shares one selection semantic.
+    change the displayed band. The selection semantic itself (exact match,
+    nearest fallback with ties toward the lower frequency, no selection ->
+    first Band) lives in band_index_for_freqs() — this wrapper only adapts
+    per-band Results to raw frequencies. Raises ValueError when ``bands`` is
+    empty.
     """
     if not bands:
         raise ValueError("no Bands to select from")
-    if freq_hz is None:
-        return 0
-    for i, band in enumerate(bands):
-        if band.freq_hz == freq_hz:
-            return i
-
-    def distance(i: int) -> tuple[float, float]:
-        band_freq = bands[i].freq_hz
-        assert band_freq is not None  # per-band Results always carry their Band
-        return (abs(band_freq - freq_hz), band_freq)
-
-    return min(range(len(bands)), key=distance)
+    freqs = []
+    for band in bands:
+        assert band.freq_hz is not None  # per-band Results always carry their Band
+        freqs.append(band.freq_hz)
+    return band_index_for_freqs(freqs, freq_hz)
 
 
 def model_to_engine_preset(model: Model) -> dict[str, object]:

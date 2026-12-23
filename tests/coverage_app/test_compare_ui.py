@@ -175,14 +175,13 @@ async def test_compare_button_runs_selected_variants_sequentially_with_flash(
 ) -> None:
     project_page, user = page
     await open_project_with_two_variants(user, project_page)
-    calls: list[str] = []
+    calls: list[tuple[str, str]] = []
     real_run_variant = compare_module.run_variant
 
     def spy(project: Project, variant: Variant, library: PresetLibrary) -> Result:
-        calls.append(variant.name)
-        # the "Simulating…" flash rendered before the blocking compute
-        # (spec ticket 12: label + one asyncio.sleep(0) yield, then compute)
-        assert find_one(user, "compare-status").text == "Simulating…"
+        # spec 13: EACH sequential Run gets its own flash — the status label
+        # names the Variant being run and updates per iteration (review fix)
+        calls.append((variant.name, find_one(user, "compare-status").text))
         return real_run_variant(project, variant, library)
 
     monkeypatch.setattr(compare_module, "run_variant", spy)
@@ -190,8 +189,12 @@ async def test_compare_button_runs_selected_variants_sequentially_with_flash(
     user.find(marker="compare-run").click()
     await wait_until(lambda: len(calls) == 2)
     await wait_for_compared(user)
-    # one action, both selected Variants, in Project order, synchronously
-    assert calls == ["Variant A", "Variant 2"]
+    # one action, both selected Variants, in Project order, each with its own
+    # flash naming the Variant being run
+    assert calls == [
+        ("Variant A", "Simulating… Variant A (1/2)"),
+        ("Variant 2", "Simulating… Variant 2 (2/2)"),
+    ]
     assert status_text(user) == "Compared 2 Variants sequentially"
 
 
@@ -383,12 +386,23 @@ async def test_band_variant_compares_per_band_with_a_shared_selector(
     title1 = find_one(user, "compare-map-1").figure["layout"]["title"]["text"]
     assert "band" not in title1
 
-    # rated-power Metrics are n/a in band mode and excluded from best-value
+    # rated-power Metrics are n/a in band mode
     assert find_one(user, "compare-cell-headroom_at_worst_seat_db-0").text == "n/a"
     assert find_one(user, "compare-cell-coverage_at_rated_power_pct-0").text == "n/a"
-    best = find_one(user, "compare-best-headroom_at_worst_seat_db")
-    # only the broadband column compares for this row
-    assert "compare-cell-headroom_at_worst_seat_db-1" in best._markers  # pylint: disable=protected-access
+
+    # review fix (cross-frequency guard): the shown Variants are at mixed
+    # frequencies (63 Hz band vs broadband), so best-value highlighting is off
+    # — the values still display, with a caption
+    await user.should_see(marker="compare-table-mixed-freq")
+    for metric in COMPARE_METRICS:
+        await user.should_not_see(marker=f"compare-best-{metric.key}")
+    assert find_one(user, "compare-cell-std_db-0").text != "n/a"
+    assert find_one(user, "compare-cell-std_db-1").text != "n/a"
+
+    # review fix (cross-frequency guard): the default pair mixes a per-band
+    # map with a broadband map — the difference map refuses it with a caption
+    await user.should_see("same frequency")
+    await user.should_not_see(marker="compare-diff-map")
 
     # switching the shared Band re-renders the band Variant's map (display-only)
     z_before = find_one(user, "compare-map-0").figure["data"][0]["z"]
@@ -398,6 +412,77 @@ async def test_band_variant_compares_per_band_with_a_shared_selector(
     )
     z_after = find_one(user, "compare-map-0").figure["data"][0]["z"]
     assert z_after != z_before
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_difference_map_refuses_a_pair_at_different_bands(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """Review fix (cross-frequency guard): two band Variants whose shared
+    selector resolution lands on DIFFERENT Bands cannot be subtracted."""
+    project_page, user = page
+    await open_project_with_two_variants(user, project_page)
+    project = project_page.project
+    assert project is not None
+    first, second = project.variants
+    first.settings.frequency_bands_hz = [63.0, 125.0]
+    first.settings.weighting = "A"
+    second.settings.frequency_bands_hz = [250.0, 500.0]  # disjoint Bands
+    second.settings.weighting = "A"
+
+    user.find(marker="compare-run").click()
+    await wait_for_compared(user)
+
+    # the shared selector defaults to the lowest frequency (63 Hz); the first
+    # Variant shows it exactly, the second falls back to its nearest Band
+    # (250 Hz) — the shared nearest-band semantic (review fix: one owner)
+    assert "band 63 Hz" in find_one(user, "compare-map-0").figure["layout"]["title"]["text"]
+    assert "band 250 Hz" in find_one(user, "compare-map-1").figure["layout"]["title"]["text"]
+
+    # 63 Hz vs 250 Hz: the difference map refuses the pair with a caption
+    await user.should_see("same frequency")
+    await user.should_not_see(marker="compare-diff-map")
+    # and the table shows no best-value highlighting at mixed frequencies
+    await user.should_see(marker="compare-table-mixed-freq")
+    await user.should_not_see(marker="compare-best-std_db")
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_same_frequency_band_pair_renders_map_and_highlighting(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """Positive case for the cross-frequency guards: two band Variants at the
+    SAME displayed Band compare normally — difference map renders and the
+    table highlights best values (rated-power rows stay n/a for both)."""
+    project_page, user = page
+    await open_project_with_two_variants(user, project_page)
+    project = project_page.project
+    assert project is not None
+    for variant in project.variants:
+        variant.settings.frequency_bands_hz = [63.0, 125.0]
+        variant.settings.weighting = "A"
+
+    user.find(marker="compare-run").click()
+    await wait_for_compared(user)
+
+    # both Variants display the same Band (63 Hz, the selector default)
+    assert "band 63 Hz" in find_one(user, "compare-map-0").figure["layout"]["title"]["text"]
+    assert "band 63 Hz" in find_one(user, "compare-map-1").figure["layout"]["title"]["text"]
+
+    # same frequency, same grid: the A−B map renders, 0-centered
+    diff = find_one(user, "compare-diff-map").figure["data"][0]
+    assert diff["zmid"] == 0.0
+    assert diff["zmin"] == -diff["zmax"]
+
+    # uniform frequency: best-value highlighting is on for rows with values…
+    await user.should_not_see(marker="compare-table-mixed-freq")
+    await user.should_see(marker="compare-best-std_db")
+    # …and off for the rated-power rows, which are n/a for BOTH band Variants
+    assert find_one(user, "compare-cell-headroom_at_worst_seat_db-0").text == "n/a"
+    assert find_one(user, "compare-cell-headroom_at_worst_seat_db-1").text == "n/a"
+    await user.should_not_see(marker="compare-best-headroom_at_worst_seat_db")
 
 
 # ---------------------------------------------------------------------------
@@ -445,7 +530,7 @@ async def test_compare_on_an_unsaved_project_writes_nothing_to_disk(
     await wait_for_compared(user)
     find_one(user, "compare-map-0")
 
-    # Compare Runs are ephemeral (judgment call (e)): no run records, no
-    # results/ directory — nothing but the seed preset on disk
+    # Compare Runs are ephemeral (user ruling): no run records, no
+    # results/ directory — nothing but the seed Model on disk
     assert not (tmp_path / "results").exists()
     assert snapshot_tree(tmp_path) == ["presets", "presets/TestBox.json"]

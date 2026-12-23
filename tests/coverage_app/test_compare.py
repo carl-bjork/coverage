@@ -23,6 +23,7 @@ from coverage_app.compare import (
 )
 from coverage_app.main import ProjectPage
 from coverage_app.project import default_variant_settings
+from coverage_app.run import band_index_for_freqs
 
 # ---------------------------------------------------------------------------
 # Catalog drift guard: the compare table's rows are the editor's 8 Metrics
@@ -138,6 +139,22 @@ def test_difference_map_refuses_different_grids() -> None:
         difference_map(a, c)
 
 
+def test_difference_map_refuses_mismatched_frequencies() -> None:
+    """Review fix (cross-frequency guard): a broadband map minus a per-band
+    map, or two different Bands, is a meaningless A−B — refused even on the
+    same grid."""
+    broadband = make_stub_result("A")
+    band_63 = make_stub_result("B", freq_hz=63.0)
+    band_125 = make_stub_result("C", freq_hz=125.0)
+    with pytest.raises(ValueError, match="different frequencies"):
+        difference_map(broadband, band_63)  # broadband vs per-band
+    with pytest.raises(ValueError, match="different frequencies"):
+        difference_map(band_63, band_125)  # two different Bands
+    # same frequency on the same grid is allowed, in both modes
+    assert difference_map(band_63, make_stub_result("D", freq_hz=63.0)) is not None
+    assert difference_map(broadband, make_stub_result("E")) is not None
+
+
 def test_diverging_half_range_ceils_to_whole_db_with_a_floor() -> None:
     assert diverging_half_range(np.array([[0.0, 3.2], [-1.0, 0.5]])) == 4.0
     assert diverging_half_range(np.array([[-7.0]])) == 7.0  # abs peak
@@ -183,3 +200,16 @@ def test_active_band_freq_exact_none_and_fallback() -> None:
     assert active_band_freq(freqs, 100.0) == 125.0  # nearest: |100-125| < |100-63|
     assert active_band_freq(freqs, 94.0) == 63.0  # tie 63/125 -> lower frequency
     assert active_band_freq([], 63.0) is None  # no band Variant selected
+
+
+def test_band_index_for_freqs_owns_the_shared_selection_semantic() -> None:
+    """Review fix: run.band_index_for_freqs is the single owner of the
+    by-frequency Band selection (the editor's band_index_for_frequency and the
+    Compare tab's active_band_freq both delegate to it)."""
+    freqs = [63.0, 125.0, 250.0]
+    assert band_index_for_freqs(freqs, 125.0) == 1  # exact match
+    assert band_index_for_freqs(freqs, None) == 0  # no selection: first Band
+    assert band_index_for_freqs(freqs, 100.0) == 1  # nearest
+    assert band_index_for_freqs(freqs, 94.0) == 0  # tie -> lower frequency
+    with pytest.raises(ValueError, match="no Bands"):
+        band_index_for_freqs([], 63.0)
