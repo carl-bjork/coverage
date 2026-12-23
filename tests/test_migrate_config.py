@@ -5,6 +5,10 @@ from the repo root at point-source ship (the CLI that consumed them is gone;
 both are recoverable from git history). The migrated files themselves live in
 examples/ and are pinned by the load-and-run tests at the bottom — those load
 the committed files through the app's own schema and Run adapter.
+
+Naming (GLOSSARY.md, same precedent as the script itself): the old-config
+DATA keys ("room", "speakers", ...) stay verbatim — they are the retired
+schema being migrated; only Python identifiers use glossary vocabulary.
 """
 
 import importlib.util
@@ -35,10 +39,11 @@ def _load_script() -> ModuleType:
 
 mc = _load_script()
 
-# The pre-migration config_example.json (Alternativ A: 4 speakers), verbatim.
-OLD_CONFIG_A = {
+# Shared old-format base of the two pre-migration example configs (they
+# differed only in title and speakers); per-case overrides below. Nested
+# dicts are shared between the two cases — tests never mutate them.
+_OLD_EXAMPLE_BASE = {
     "room": {"length": 30.0, "width": 15.0, "height": 10.0},
-    "title": "Alternativ A: 2 högtalare per kortsida (4 st totalt)",
     "listener_height": 1.5,
     "audience_area": {"x": [2.0, 28.0], "y": [0.0, 15.0]},
     "grid_step": 0.5,
@@ -52,6 +57,12 @@ OLD_CONFIG_A = {
         "pitch_max_deg": 45.0,
         "pitch_step_deg": 1.0,
     },
+}
+
+# The pre-migration config_example.json (Alternativ A: 4 sources), verbatim.
+OLD_CONFIG_A = {
+    **_OLD_EXAMPLE_BASE,
+    "title": "Alternativ A: 2 högtalare per kortsida (4 st totalt)",
     "speakers": [
         {
             "name": "W1",
@@ -84,23 +95,10 @@ OLD_CONFIG_A = {
     ],
 }
 
-# The pre-migration config_example_single.json (Alternativ B: 2 speakers), verbatim.
+# The pre-migration config_example_single.json (Alternativ B: 2 sources), verbatim.
 OLD_CONFIG_B = {
-    "room": {"length": 30.0, "width": 15.0, "height": 10.0},
+    **_OLD_EXAMPLE_BASE,
     "title": "Alternativ B: 1 högtalare per kortsida (2 st totalt)",
-    "listener_height": 1.5,
-    "audience_area": {"x": [2.0, 28.0], "y": [0.0, 15.0]},
-    "grid_step": 0.5,
-    "target_spl_db": 85.0,
-    "color_range_db": [70.0, 100.0],
-    "calibrate_avg_db": 85.0,
-    "amp_power_w": 25.0,
-    "auto_aim": {
-        "enabled": True,
-        "pitch_min_deg": 0.0,
-        "pitch_max_deg": 45.0,
-        "pitch_step_deg": 1.0,
-    },
     "speakers": [
         {
             "name": "W",
@@ -216,7 +214,7 @@ def test_absent_optional_keys_get_explicit_old_defaults():
     assert project.name == "minimal"  # no title -> the caller's fallback name
     venue = project.venue
     assert venue.ear_height_m == 1.2  # old engine default, written explicitly
-    # no audience_area -> the whole room (old semantics)
+    # no audience_area -> the whole venue (old semantics)
     assert [(p.x, p.y) for p in project.audience.polygon] == [
         (0.0, 0.0),
         (20.0, 0.0),
@@ -224,9 +222,9 @@ def test_absent_optional_keys_get_explicit_old_defaults():
         (0.0, 10.0),
     ]
     variant = project.variants[0]
-    source = variant.sources[0]
-    assert source.name == "Source 1"  # missing name generated
-    assert (source.aim.yaw_deg, source.aim.pitch_deg) == (0.0, 0.0)
+    entry = variant.sources[0]
+    assert entry.name == "Source 1"  # missing name generated
+    assert (entry.aim.yaw_deg, entry.aim.pitch_deg) == (0.0, 0.0)
     settings = variant.settings
     assert settings.target_spl_db == 85.0
     assert settings.grid_step_m == 0.5
@@ -263,13 +261,74 @@ def test_list_audience_area_is_rejected():
         mc.migrate_config(old, source="<test>")
 
 
-def test_missing_amp_power_w_is_rejected():
-    old = {
+def _no_amp_power_config(speakers: list[dict]) -> dict:
+    return {
         "room": {"length": 20.0, "width": 10.0, "height": 6.0},
-        "speakers": [{"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]}],
+        "speakers": speakers,
     }
+
+
+def test_absent_amp_power_w_single_model_writes_model_rating_explicitly():
+    """Old engine default (engine.py): the single Model's continuous rating."""
+    old = _no_amp_power_config([{"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]}])
+    data, notes = mc.migrate_config(
+        old, source="<test>", model_power_ratings={"C5215-W MKIII": 500.0}
+    )
+    project = project_from_dict(data, source="<test>")
+    assert project.variants[0].settings.power_w == 500.0
+    assert any("continuous rating" in note and "500.0" in note for note in notes)
+
+
+def test_absent_amp_power_w_single_model_without_ratings_is_rejected():
+    old = _no_amp_power_config([{"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]}])
     with pytest.raises(mc.MigrationError, match="amp_power_w"):
         mc.migrate_config(old, source="<test>")
+
+
+def test_absent_amp_power_w_multi_model_is_rejected():
+    """One per-Variant power_w cannot represent per-model ratings (old engine
+    raised ConfigError for the same input)."""
+    old = _no_amp_power_config(
+        [
+            {"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]},
+            {"model": "VEXO115", "position": [2.0, 1.0, 5.0]},
+        ]
+    )
+    with pytest.raises(mc.MigrationError, match="amp_power_w"):
+        mc.migrate_config(
+            old,
+            source="<test>",
+            model_power_ratings={"C5215-W MKIII": 500.0, "VEXO115": 300.0},
+        )
+
+
+def test_auto_aim_behavior_note_emitted_when_auto_aim_absent():
+    """The old default was enabled=True even with no auto_aim key (engine.py),
+    so old runs auto-aimed; the note must fire in that case too."""
+    old = {
+        "room": {"length": 20.0, "width": 10.0, "height": 6.0},
+        "amp_power_w": 50.0,
+        "speakers": [{"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]}],
+    }
+    _, notes = mc.migrate_config(old, source="<test>")
+    joined = "\n".join(notes)
+    assert "auto-aim behavior change" in joined
+    assert "old INPUTS" in joined
+
+
+def test_auto_aim_behavior_note_skipped_when_enabled_false():
+    """With enabled explicitly false, old runs kept the config pitch — no
+    behavioral-change note (the enabled key itself is still reported dropped)."""
+    old = {
+        "room": {"length": 20.0, "width": 10.0, "height": 6.0},
+        "amp_power_w": 50.0,
+        "auto_aim": {"enabled": False},
+        "speakers": [{"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]}],
+    }
+    _, notes = mc.migrate_config(old, source="<test>")
+    joined = "\n".join(notes)
+    assert "auto-aim behavior change" not in joined
+    assert "auto_aim.enabled" in joined
 
 
 def test_main_writes_a_loadable_project(tmp_path, capsys):
@@ -283,6 +342,20 @@ def test_main_writes_a_loadable_project(tmp_path, capsys):
     assert project.name == OLD_CONFIG_A["title"]
 
 
+def test_main_uses_preset_rating_when_amp_power_w_absent(tmp_path):
+    """End-to-end wiring: main() passes the preset library's continuous
+    ratings, so a single-Model config without amp_power_w migrates with the
+    real rating (C5215-W MKIII: 500 W continuous per presets/)."""
+    old = _no_amp_power_config([{"model": "C5215-W MKIII", "position": [1.0, 1.0, 5.0]}])
+    old_path = tmp_path / "old.json"
+    old_path.write_text(json.dumps(old), encoding="utf-8")
+    out_path = tmp_path / "project.json"
+    assert mc.main(["migrate_config.py", str(old_path), str(out_path)]) == 0
+    project = load_project(out_path)
+    assert project.variants[0].settings.power_w == 500.0
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("filename", "source_count"),
     [("project_example.json", 4), ("project_example_single.json", 2)],
