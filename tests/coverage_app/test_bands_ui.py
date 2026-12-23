@@ -16,6 +16,7 @@ helpers.py.
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
+import numpy as np
 import pytest
 from helpers import (  # noqa: F401  (anyio_backend is a pytest fixture)
     anyio_backend,
@@ -31,8 +32,9 @@ from nicegui.testing.user import User
 from nicegui.testing.user_simulation import user_simulation
 
 import engine
-from coverage_app.main import ProjectPage
+from coverage_app.main import ProjectPage, band_index_for_frequency
 from coverage_app.records import list_run_records
+from coverage_app.run import Result
 
 
 @pytest.fixture
@@ -57,6 +59,44 @@ async def set_bands(user: User, page: ProjectPage, text: str, first_hz: float | 
             and page.result.freq_hz == first_hz
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# band_index_for_frequency (review fix 3): selection kept by frequency
+# ---------------------------------------------------------------------------
+
+
+def _stub_band(freq_hz: float) -> Result:
+    """A minimal per-band Result for band_index_for_frequency unit tests."""
+    return Result(
+        variant_name="V",
+        xs=np.array([0.0]),
+        ys=np.array([0.0]),
+        spl_db=np.zeros((1, 1)),
+        metrics={},
+        source_stats=[],
+        receivers=[],
+        cap_check=None,
+        summation="incoherent",
+        drive_power_w=1.0,
+        target_spl_db=85.0,
+        freq_hz=freq_hz,
+    )
+
+
+def test_band_index_for_frequency_exact_match_and_no_selection() -> None:
+    bands = [_stub_band(f) for f in (63.0, 125.0, 250.0)]
+    assert band_index_for_frequency(bands, 125.0) == 1
+    assert band_index_for_frequency(bands, None) == 0  # no prior selection: first band
+
+
+def test_band_index_for_frequency_fallback_is_nearest() -> None:
+    """Judgment call (flagged in main.py): a disappeared frequency falls back
+    to the nearest band by absolute difference, ties toward the lower one."""
+    bands = [_stub_band(f) for f in (63.0, 125.0, 250.0)]
+    assert band_index_for_frequency(bands, 100.0) == 1  # |100-125| < |100-63|
+    assert band_index_for_frequency(bands, 200.0) == 2
+    assert band_index_for_frequency(bands, 94.0) == 0  # tie 63/125 -> lower (63)
 
 
 # ---------------------------------------------------------------------------
@@ -288,3 +328,87 @@ async def test_simulate_on_band_variant_writes_one_record_per_band(
     await user.should_see("125 Hz band")
     # per-band records show n/a for the rated-power catalog metrics
     assert find_one(user, "run-record-metric-headroom_at_worst_seat_db-0").text.endswith("n/a")
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: failure paths and selection stability
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_failed_band_to_broadband_switch_keeps_previous_band_results_stale(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """Spec 12 item 8 regression (review fix 1): a failed band->broadband
+    switch must keep the previous per-band Results, ALL stale-marked — the
+    Run state is only reassigned on success, so the failed switch cannot
+    discard all bands but the displayed one."""
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)
+    await set_bands(user, project_page, "63, 125", 63.0)
+
+    # coherent summation is valid in band mode: a fresh, unstale band Run
+    result_before = project_page.result
+    select_option(user, "settings-summation", "coherent")
+    await wait_until(
+        lambda: project_page.result is not None and project_page.result is not result_before
+    )
+    bands_before = project_page._band_results  # pylint: disable=protected-access
+    displayed_before = project_page.result
+    assert bands_before is not None and len(bands_before) == 2
+    assert displayed_before is not None and not displayed_before.stale
+
+    # clearing the bands makes the Run broadband — and coherent-without-bands
+    # is refused, so the switch FAILS. The previous per-band Results must be
+    # kept, all stale-marked (review fix 1; the old code nulled _band_results
+    # before the Run raised and kept only the displayed band).
+    set_value(user.find("Frequency bands"), "")
+    await wait_until(
+        lambda: any("Run failed" in m and "coherent" in m for m in user.notify.messages)
+    )
+    assert project_page._band_results is bands_before  # pylint: disable=protected-access
+    assert all(band.stale for band in bands_before)
+    assert project_page.result is displayed_before
+    assert displayed_before.stale
+    await user.should_see(marker="run-stale")
+    await user.should_see(marker="run-band-select")  # the kept band set still renders
+    await user.should_see("Run failed")
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+async def test_band_selection_follows_frequency_when_the_band_list_changes(
+    page: tuple[ProjectPage, User],
+) -> None:
+    """Review fix 3: the band selection is kept by frequency, not list
+    position, so editing the band list cannot silently change the displayed
+    band."""
+    project_page, user = page
+    await open_new_project_with_source(user, project_page)
+    await set_bands(user, project_page, "63, 125, 250", 63.0)
+    select_option(user, "run-band-select", 1)  # 125 Hz
+    await wait_until(
+        lambda: project_page.result is not None and project_page.result.freq_hz == 125.0
+    )
+
+    # insert a band before the selected one: index-based selection would
+    # silently switch the display to 63 Hz
+    result_before = project_page.result
+    set_value(user.find("Frequency bands"), "31.5, 63, 125, 250")
+    await wait_until(
+        lambda: project_page.result is not None and project_page.result is not result_before
+    )
+    result = project_page.result
+    assert result is not None and result.freq_hz == 125.0
+    assert find_one(user, "run-band-select").value == 2  # 125 Hz at its new position
+
+    # remove the selected frequency: fallback to the nearest band (flagged
+    # judgment call) — |125-63| < |250-125|, so 63 Hz is displayed
+    result_before = project_page.result
+    set_value(user.find("Frequency bands"), "63, 250")
+    await wait_until(
+        lambda: project_page.result is not None and project_page.result is not result_before
+    )
+    result = project_page.result
+    assert result is not None and result.freq_hz == 63.0

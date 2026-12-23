@@ -38,6 +38,8 @@ from coverage_app.run import (
     BandSweepResult,
     Result,
     RunError,
+    format_band_label,
+    is_band_variant,
     run_variant,
     run_variant_bands,
 )
@@ -485,6 +487,33 @@ def test_band_run_never_calls_the_cli_entry_points(
     project = _band_project(_source("Main", "C5215-W MKIII", 10.0, 7.5), bands=[125.0, 250.0])
     sweep = run_variant_bands(project, project.variants[0], library)
     assert all(band.metrics["n_points"] > 0 for band in sweep.bands)
+
+
+# ---------------------------------------------------------------------------
+# Shared band helpers (review fixes 4+5): single-sourced dispatch + labels
+# ---------------------------------------------------------------------------
+
+
+def test_is_band_variant_predicate() -> None:
+    """The single band/broadband dispatch predicate used by all four sites."""
+    project = new_project()
+    variant = project.variants[0]
+    assert not is_band_variant(variant)
+    variant.settings.frequency_bands_hz = [125.0]
+    assert is_band_variant(variant)
+    variant.settings.frequency_bands_hz = None
+    assert not is_band_variant(variant)
+
+
+def test_format_band_label_single_sources_the_frequency_formatting() -> None:
+    assert format_band_label(None) == ""
+    assert format_band_label(None, template=", band {band}") == ""
+    assert format_band_label(63.0) == "63 Hz"
+    assert format_band_label(63.0, template=", band {band}") == ", band 63 Hz"
+    assert format_band_label(125.0, template=" · {band} band") == " · 125 Hz band"
+    assert format_band_label(250.0, template="coverage in the {band} band") == (
+        "coverage in the 250 Hz band"
+    )
 
 
 # ---------------------------------------------------------------------------

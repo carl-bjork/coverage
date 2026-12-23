@@ -75,8 +75,16 @@ from .project import (
     save_project,
     unresolved_model_names,
 )
-from .records import RunRecord, list_run_records, write_run_record
-from .run import Result, RunError, auto_aim_source, run_variant, run_variant_bands
+from .records import RunRecord, list_run_records, write_run_records
+from .run import (
+    Result,
+    RunError,
+    auto_aim_source,
+    format_band_label,
+    is_band_variant,
+    run_variant,
+    run_variant_bands,
+)
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +125,31 @@ def parse_frequency_bands(text: str) -> list[float] | None:
 def format_frequency_bands(bands: list[float] | None) -> str:
     """Inverse of parse_frequency_bands for display in the settings form."""
     return "" if bands is None else ", ".join(f"{band:g}" for band in bands)
+
+
+def band_index_for_frequency(bands: list[Result], freq_hz: float | None) -> int:
+    """The Band to display for a selected frequency (ticket 10, review fix 3).
+
+    The page keeps its band selection by FREQUENCY, not list position, so
+    editing the band list cannot silently change the displayed band. Fallback
+    (judgment call, flagged for review): when the selected frequency no longer
+    exists in the list, the nearest Band by absolute frequency difference wins
+    (ties toward the lower frequency); with no prior selection, the first Band.
+    """
+    if not bands:
+        raise ValueError("no Bands to select from")
+    if freq_hz is None:
+        return 0
+    for i, band in enumerate(bands):
+        if band.freq_hz == freq_hz:
+            return i
+
+    def distance(i: int) -> tuple[float, float]:
+        band_freq = bands[i].freq_hz
+        assert band_freq is not None  # per-band Results always carry their Band
+        return (abs(band_freq - freq_hz), band_freq)
+
+    return min(range(len(bands)), key=distance)
 
 
 def parse_band_max_spl(text: str) -> dict[str, float] | None:
@@ -179,7 +212,8 @@ class ProjectPage:
         self._result: Result | None = None
         self._result_variant: Variant | None = None
         self._band_results: list[Result] | None = None  # per-band Results, None = broadband
-        self._band_index: int = 0  # the displayed band (index into _band_results)
+        self._band_freq_hz: float | None = None  # displayed Band's frequency; the selection
+        # is kept by frequency, not list position (review fix 3)
         self._run_error: str | None = None  # last Run failure message (shown in the status)
         self._last_auto_error: str | None = None  # dedupe identical auto re-sim failures
         self._run_container: ui.column | None = None
@@ -615,7 +649,9 @@ class ProjectPage:
                 "grid_step_m",
             )
             self._bind_run(
-                ui.select(SUMMATION_OPTIONS, label="Summation", value=settings.summation),
+                ui.select(SUMMATION_OPTIONS, label="Summation", value=settings.summation).mark(
+                    "settings-summation"
+                ),
                 settings,
                 "summation",
             )
@@ -748,7 +784,10 @@ class ProjectPage:
 
         Sets the "Simulating…" status, yields to the event loop once so the
         label renders, then computes. On failure: error notification, previous
-        Result kept but marked stale.
+        Result kept but marked stale. The Run state (_band_results,
+        _band_freq_hz, _result) is reassigned ONLY on success (review fix 1):
+        a failed Run — including a failed band->broadband switch — keeps the
+        previous Result(s), all marked stale (spec ticket 12 item 8).
         """
         project = self._project
         variant = self._canvas_variant
@@ -758,22 +797,29 @@ class ProjectPage:
             return
         self._set_run_status("Simulating…")
         await asyncio.sleep(0)  # let the label render before the blocking compute
+        new_band_results: list[Result] | None = None
+        new_freq_hz: float | None = None
+        new_result: Result | None = None
         try:
-            if variant.settings.frequency_bands_hz:
-                # band-mode Run (ticket 10): one Result per band; the page
-                # displays the selected band (kept across re-Runs, clamped)
+            if is_band_variant(variant):
+                # band-mode Run (ticket 10): one Result per Band; the page
+                # displays the Band selected by FREQUENCY (kept across
+                # re-Runs; fallback when it disappeared, see
+                # band_index_for_frequency)
                 sweep = run_variant_bands(project, variant, self._library)
-                self._band_results = sweep.bands
-                self._band_index = min(self._band_index, len(sweep.bands) - 1)
-                self._result = sweep.bands[self._band_index]
+                new_band_results = sweep.bands
+                new_result = new_band_results[
+                    band_index_for_frequency(new_band_results, self._band_freq_hz)
+                ]
+                new_freq_hz = new_result.freq_hz
             else:
-                self._band_results = None
-                self._band_index = 0
-                self._result = run_variant(project, variant, self._library)
+                new_result = run_variant(project, variant, self._library)
         except RunError as e:
             self._run_error = str(e)
             # the previous Result(s) are kept but marked stale — in band mode
-            # ALL bands belong to the failed Run, not just the displayed one
+            # ALL bands belong to the failed Run, not just the displayed one;
+            # the state above was not reassigned, so a failed band->broadband
+            # switch keeps the previous per-band Results too (review fix 1)
             stale_results = (
                 self._band_results
                 if self._band_results is not None
@@ -789,12 +835,16 @@ class ProjectPage:
                 self._last_auto_error = str(e)
             self._render_run()
             return
+        # success: reassign the Run state only now
+        assert new_result is not None
+        self._band_results = new_band_results
+        self._band_freq_hz = new_freq_hz
+        self._result = new_result
         self._result_variant = variant
         self._run_error = None
         self._last_auto_error = None
         if manual:
-            assert self._result is not None  # set above on the success path
-            results = self._band_results if self._band_results is not None else [self._result]
+            results = new_band_results if new_band_results is not None else [new_result]
             self._record_run(project, variant, results)
         self._render_run()
 
@@ -807,7 +857,9 @@ class ProjectPage:
         Run still executes and displays as an ephemeral Result, but no record
         is written and the user is told to save first. Band-mode Runs (ticket
         10) write ONE record per band (records.py judgment call): each band
-        Result is a complete Result with its own artifacts.
+        Result is a complete Result with its own artifacts. The set is written
+        through records.write_run_records(), which removes the whole partial
+        set again if any band's record fails (review fix 2).
         """
         if self._path is None:
             ui.notify(
@@ -816,14 +868,12 @@ class ProjectPage:
                 type="warning",
             )
             return
-        dir_names = []
-        for result in results:
-            try:
-                record = write_run_record(project, variant, result, self._path, self._library)
-            except FormatError as e:
-                ui.notify(f"Run record could not be written: {e}", type="negative")
-                return
-            dir_names.append(record.dir_name)
+        try:
+            records = write_run_records(project, variant, results, self._path, self._library)
+        except FormatError as e:
+            ui.notify(f"Run record could not be written: {e}", type="negative")
+            return
+        dir_names = [record.dir_name for record in records]
         if len(dir_names) == 1:
             ui.notify(f"Run record saved: {dir_names[0]}", type="positive")
         else:
@@ -847,7 +897,7 @@ class ProjectPage:
             self._result = None
             self._result_variant = None
             self._band_results = None
-            self._band_index = 0
+            self._band_freq_hz = None
             self._run_error = None
         self._run_container.clear()
         self._heatmap = None
@@ -878,11 +928,7 @@ class ProjectPage:
                 elif self._result is None:
                     self._run_status.text = "No Result yet — press Simulate or edit the design."
                 else:
-                    band_text = (
-                        ""
-                        if self._result.freq_hz is None
-                        else f", band {self._result.freq_hz:g} Hz"
-                    )
+                    band_text = format_band_label(self._result.freq_hz, template=", band {band}")
                     self._run_status.text = (
                         f"Up to date — {self._result.variant_name} "
                         f"(ephemeral Result{band_text}, {self._result.summation} summation, "
@@ -919,11 +965,11 @@ class ProjectPage:
         # dict options map value -> label (NiceGUI convention, like
         # WEIGHTING_OPTIONS): the band index is the value, the frequency the
         # label; e.value on change is the index
-        options = {i: f"{band.freq_hz:g} Hz" for i, band in enumerate(bands)}
+        options = {i: format_band_label(band.freq_hz) for i, band in enumerate(bands)}
         ui.select(
             options,
             label="Frequency band",
-            value=self._band_index,
+            value=band_index_for_frequency(bands, self._band_freq_hz),
             on_change=lambda e: self._select_band(int(e.value)),
         ).props("dense").mark("run-band-select")
         ui.label(
@@ -931,11 +977,16 @@ class ProjectPage:
         ).classes("text-caption")
 
     def _select_band(self, index: int) -> None:
-        """Band selector change: display another band's Result (no re-Run)."""
+        """Band selector change: display another Band's Result (no re-Run).
+
+        The selection is stored as the Band's frequency, not its list position
+        (review fix 3), so editing the band list cannot silently switch the
+        displayed band.
+        """
         bands = self._band_results
         if bands is None or not 0 <= index < len(bands):
             return
-        self._band_index = index
+        self._band_freq_hz = bands[index].freq_hz
         self._result = bands[index]
         self._render_run()
 
@@ -982,7 +1033,7 @@ class ProjectPage:
         with ui.column().classes("w-full").mark(f"run-record-{index}"):
             with ui.row().classes("items-center"):
                 ui.label(f"{record.timestamp[:19].replace('T', ' ')} UTC").classes("text-caption")
-                band_text = "" if record.freq_hz is None else f" · {record.freq_hz:g} Hz band"
+                band_text = format_band_label(record.freq_hz, template=" · {band} band")
                 ui.label(f"{record.variant_name}{band_text}").mark(f"run-record-variant-{index}")
             with ui.grid(columns=4).classes("w-full"):
                 for label, key, fmt in self.AUDIENCE_METRICS:
@@ -1143,9 +1194,10 @@ class ProjectPage:
                     "text": (
                         f"{result.variant_name} — "
                         + (
-                            "broadband coverage"
-                            if result.freq_hz is None
-                            else f"coverage in the {result.freq_hz:g} Hz band"
+                            format_band_label(
+                                result.freq_hz, template="coverage in the {band} band"
+                            )
+                            or "broadband coverage"
                         )
                         + f" at {project.venue.ear_height_m:g} m ear height"
                     )

@@ -22,6 +22,7 @@ from coverage_app.project import (
     Project,
     Receiver,
     Source,
+    Variant,
     default_source_aim,
     new_project,
     project_from_dict,
@@ -29,10 +30,12 @@ from coverage_app.project import (
 )
 from coverage_app.records import (
     CATALOG_METRIC_KEYS,
+    INDEX_FILE_NAME,
     RESULTS_DIR_NAME,
     list_run_records,
     results_dir,
     write_run_record,
+    write_run_records,
 )
 from coverage_app.run import Result, run_variant, run_variant_bands
 
@@ -469,3 +472,68 @@ def test_index_entries_without_freq_hz_still_parse(
     records = list_run_records(path)
     assert len(records) == 1
     assert records[0].freq_hz is None
+
+
+# ---------------------------------------------------------------------------
+# write_run_records: the band set's no-partial-record invariant (review fix 2)
+# ---------------------------------------------------------------------------
+
+
+def test_band_record_set_failure_removes_the_partial_set(
+    tmp_path: Path, library: PresetLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure on band N of a multi-band Simulate removes the run
+    directories written during that attempt and restores the index — no
+    partial set remains; records from earlier Simulates are untouched."""
+    project = _band_project()
+    path = tmp_path / "hall.json"
+    save_project(project, path, model_names=library.names)
+    variant = project.variants[0]
+    sweep = run_variant_bands(project, variant, library)
+
+    # a prior record (an earlier Simulate) that must survive the failed set
+    prior = write_run_record(project, variant, sweep.bands[0], path, library)
+
+    real_png = records_module._write_coverage_png
+
+    def fail_on_125hz(p: Path, proj: Project, var: Variant, result: Result) -> None:
+        if result.freq_hz == 125.0:
+            raise FormatError("simulated PNG write failure")
+        real_png(p, proj, var, result)
+
+    monkeypatch.setattr(records_module, "_write_coverage_png", fail_on_125hz)
+
+    with pytest.raises(FormatError, match="simulated PNG write failure"):
+        write_run_records(project, variant, sweep.bands, path, library)
+
+    # only the prior record remains — on disk and in the index
+    assert [r.dir_name for r in list_run_records(path)] == [prior.dir_name]
+    run_dirs = sorted(p.name for p in results_dir(path).iterdir() if p.is_dir())
+    assert run_dirs == [prior.dir_name]
+    index_doc = json.loads((results_dir(path) / INDEX_FILE_NAME).read_text(encoding="utf-8"))
+    assert [run["dir"] for run in index_doc["runs"]] == [prior.dir_name]
+
+
+def test_band_record_set_failure_without_prior_records_leaves_no_trace(
+    tmp_path: Path, library: PresetLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no prior records, a failed band set leaves no index and no run
+    directories at all."""
+    project = _band_project()
+    path = tmp_path / "hall.json"
+    save_project(project, path, model_names=library.names)
+    variant = project.variants[0]
+    sweep = run_variant_bands(project, variant, library)
+
+    def fail_always(*args: object, **kwargs: object) -> None:
+        raise FormatError("simulated PNG write failure")
+
+    monkeypatch.setattr(records_module, "_write_coverage_png", fail_always)
+
+    with pytest.raises(FormatError, match="simulated PNG write failure"):
+        write_run_records(project, variant, sweep.bands, path, library)
+
+    assert list_run_records(path) == []
+    out_root = results_dir(path)
+    assert not (out_root / INDEX_FILE_NAME).exists()
+    assert not out_root.is_dir() or list(out_root.iterdir()) == []

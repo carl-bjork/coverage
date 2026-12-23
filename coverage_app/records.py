@@ -63,7 +63,10 @@ Judgment calls (flagged for review):
   (run.freq_hz — the embedded Project document already captures
   frequency_bands_hz), in metrics.json (freq_hz) and in the index entry
   (freq_hz, optional on read so pre-ticket-10 index.json files still parse).
-  Automatic re-simulations stay ephemeral regardless.
+  Automatic re-simulations stay ephemeral regardless. The UI writes the set
+  through write_run_records(), which extends the no-partial-record invariant
+  to the whole band set: a failure on band N removes the run directories
+  written during that Simulate attempt and restores the index (review fix).
 
 Vocabulary per GLOSSARY.md: Project, Variant, Source, Model, Run, Result,
 Metric.
@@ -97,7 +100,7 @@ from .jsonval import (
 )
 from .models import PresetLibrary, model_to_dict
 from .project import Project, Variant, project_to_dict
-from .run import Result, audience_polygon_mask
+from .run import Result, audience_polygon_mask, format_band_label
 
 FORMAT_VERSION = 1
 
@@ -295,7 +298,7 @@ def _write_coverage_png(path: Path, project: Project, variant: Variant, result: 
     ]
     settings = variant.settings
     mask = audience_polygon_mask(result.xs, result.ys, project.audience.polygon)
-    band_text = "" if result.freq_hz is None else f", {result.freq_hz:g} Hz band"
+    band_text = format_band_label(result.freq_hz, template=", {band} band")
     try:
         engine.write_png(
             result.spl_db,
@@ -376,6 +379,48 @@ def write_run_record(
     index["runs"].append(_record_to_dict(record))
     save_json_file(index, out_root / INDEX_FILE_NAME)
     return record
+
+
+def write_run_records(
+    project: Project,
+    variant: Variant,
+    results: list[Result],
+    project_path: Path,
+    library: PresetLibrary,
+    *,
+    now: datetime | None = None,
+) -> list[RunRecord]:
+    """Persist a Run's Results as run records — one per Result (band mode: one
+    record per Band, ticket 10; the UI's Simulate passes the band Results).
+
+    Extends the ticket-06 no-partial-record invariant to the whole set
+    (review fix): if any record fails, every run directory written during
+    THIS call is removed again and the index is restored to its prior state,
+    so a failed multi-band Simulate leaves no partial set behind. Records
+    written by earlier calls are untouched. ``now`` injects the timestamp
+    (tests); all records of one call share it (their directory names differ
+    by the band suffix). Raises FormatError on any problem.
+    """
+    timestamp = now if now is not None else datetime.now(UTC)
+    out_root = results_dir(project_path)
+    index_path = out_root / INDEX_FILE_NAME
+    index_existed = index_path.exists()
+    index_before = _load_index(out_root)  # fail fast on a corrupt index, before writing
+    written: list[RunRecord] = []
+    try:
+        for result in results:
+            written.append(
+                write_run_record(project, variant, result, project_path, library, now=timestamp)
+            )
+    except Exception:
+        for record in written:
+            shutil.rmtree(out_root / record.dir_name, ignore_errors=True)
+        if index_existed:
+            save_json_file(index_before, index_path)
+        else:
+            index_path.unlink(missing_ok=True)
+        raise
+    return written
 
 
 # ---------------------------------------------------------------------------

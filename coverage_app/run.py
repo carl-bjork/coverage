@@ -108,6 +108,32 @@ class RunError(ValueError):
     """
 
 
+def is_band_variant(variant: Variant) -> bool:
+    """Whether the Variant runs in band mode: frequency_bands_hz set (ticket 10).
+
+    The single band/broadband dispatch predicate (GLOSSARY.md: a band-mode
+    Run produces one Result per Band). run_variant(), run_variant_bands(),
+    auto_aim_source() and the page (main.py) all dispatch through it so the
+    sites cannot drift apart (review fix).
+    """
+    return bool(variant.settings.frequency_bands_hz)
+
+
+def format_band_label(freq_hz: float | None, *, template: str = "{band}") -> str:
+    """Display label of a Band; '' when broadband (freq_hz None) (ticket 10).
+
+    Single source of the band-label conditional and the frequency formatting
+    across the Run status, heatmap title, band selector and run-record list
+    (main.py) and the record PNG title (records.py) — review fix. Site-specific
+    wording stays at the call site via ``template``: ``{band}`` is replaced by
+    the formatted frequency (e.g. '63 Hz'), so
+    ``format_band_label(63.0, template=", band {band}")`` is ', band 63 Hz'.
+    """
+    if freq_hz is None:
+        return ""
+    return template.format(band=f"{freq_hz:g} Hz")
+
+
 @dataclass
 class LimitCheck:
     """One SPL value evaluated against a limit: pass/fail + margin in dB.
@@ -632,7 +658,7 @@ def run_variant(project: Project, variant: Variant, library: PresetLibrary) -> R
     engine.ConfigError is re-raised as RunError so the page has a single
     exception type.
     """
-    if variant.settings.frequency_bands_hz:
+    if is_band_variant(variant):
         raise RunError(
             f"Variant {variant.name!r} has frequency bands set — use run_variant_bands() "
             "for a band-mode Run (one Result per band)"
@@ -657,12 +683,13 @@ def run_variant_bands(
     engine's run_bands() itself is never called (CLI entry point). Raises
     RunError when the Variant has no bands or the Run cannot execute.
     """
-    bands = variant.settings.frequency_bands_hz
-    if not bands:
+    if not is_band_variant(variant):
         raise RunError(
             f"Variant {variant.name!r} has no frequency bands — use run_variant() "
             "for a broadband Run"
         )
+    bands = variant.settings.frequency_bands_hz
+    assert bands  # is_band_variant above guarantees a non-empty list
     _validate_run_inputs(project, variant)
     inputs = _build_engine_inputs(project, variant, library)
     return BandSweepResult(
@@ -704,7 +731,7 @@ def auto_aim_source(
       band sweeps themselves run through run_variant_bands(). Line Array
       auto-aim is deferred to the pinned 07/08 effort.
     """
-    if variant.settings.frequency_bands_hz:
+    if is_band_variant(variant):
         raise RunError(
             "auto-aim is broadband only — band sweeps are not supported for auto-aim "
             "(ticket 10); clear Frequency bands to auto-aim"
