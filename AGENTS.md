@@ -1,7 +1,8 @@
 # AGENTS.md — Coverage
 
-Free-field SPL coverage simulation, becoming a NiceGUI web app (the product;
-the CLI is being retired). Solo project (Carl). Python 3.13, uv.
+Free-field SPL coverage simulation as a NiceGUI web app (the product; the
+CLI was retired at point-source ship, ticket 13 — the app is the only
+frontend). Solo project (Carl). Python 3.13, uv.
 
 ## Read first
 
@@ -15,12 +16,13 @@ the CLI is being retired). Solo project (Carl). Python 3.13, uv.
   Splay, Aim, Run, Result, Metric). These terms are load-bearing, and
   `GLOSSARY.md` is the single vocabulary source: spec tickets defer to it —
   surface wording conflicts instead of choosing.
-  Exception: the legacy engine (`engine.py`, `coverage_sim.py`,
-  `compare_speakers.py`) keeps its pre-glossary identifier names until it
-  retires (ticket 13) — renaming now would be a wide refactor outside
-  ticket 01's mechanical-reformat scope, and config keys are pinned by
-  existing config files. All NEW code from ticket 02 onward must use
-  GLOSSARY.md vocabulary (Source/Venue/Audience/Model etc.).
+  Exception: the legacy engine (`engine.py`) keeps its pre-glossary
+  identifier names — renaming now would be a wide refactor outside
+  ticket 01's mechanical-reformat scope. The legacy frontends
+  (`coverage_sim.py`, `compare_speakers.py`) were retired in ticket 13
+  (2026-12-21) and live on only in git history. All NEW code from
+  ticket 02 onward must use GLOSSARY.md vocabulary
+  (Source/Venue/Audience/Model etc.).
 
 ## Development standards (agreed 2026-12-18)
 
@@ -47,9 +49,9 @@ behind it.
   only for wide/risky refactors (e.g. the ticket-01 engine refactor).
 - **Logging:** stdlib `logging` in app/engine code; `print()` only in
   throwaway scripts; library code raises exceptions, never `sys.exit()`.
-  Transition exception: `engine.py` keeps its console output behind quiet
-  flags (`run()`/`run_bands(quiet=True)` for app code) to preserve
-  byte-identical CLI behavior; this lifts when the app layer owns output
-  (ticket 02 onward) and the CLI retires (ticket 13).
+  Legacy exception: `engine.py` keeps its console output behind quiet
+  flags (`run()`/`run_bands(quiet=True)`) — historical CLI machinery that
+  no frontend calls any more (the CLI retired in ticket 13); app code
+  composes the engine's lower-level functions instead.
 - **Dependencies:** uv + `pyproject.toml` as single source of truth;
   `requires-python = ">=3.13,<3.14"`; `uv.lock` committed.

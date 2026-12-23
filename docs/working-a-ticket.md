@@ -43,4 +43,5 @@ the driving session records status and delivery notes afterwards.
   records status and delivery notes.
 - `.scratch/` holds throwaway prototypes: read-only design reference,
   never promote its code, never commit it.
-- Do not change `engine.py` / `coverage_sim.py` unless the ticket says so.
+- Do not change `engine.py` unless the ticket says so (the retired CLI
+  wrapper `coverage_sim.py` lives on only in git history — ticket 13).

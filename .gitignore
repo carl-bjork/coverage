@@ -15,6 +15,3 @@ venv/
 # User-specific config (examples are committed)
 config.json
 config_single.json
-
-# Generated output
-compare/

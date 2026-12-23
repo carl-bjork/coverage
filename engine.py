@@ -17,7 +17,9 @@ Physics model (as agreed): free-field only.
 
 This module is the library the app calls in-process: no side effects on
 import, and invalid input raises ConfigError instead of exiting. The CLI
-lives in coverage_sim.py, a thin wrapper over this module.
+wrapper (coverage_sim.py) was retired at point-source ship (ticket 13) —
+the NiceGUI app is the only frontend; the wrapper remains recoverable from
+git history.
 
 Outputs (written by run()/run_bands()): terminal summary + ASCII heatmap,
 PNG map, per-point CSV, summary CSV.
@@ -34,8 +36,9 @@ import numpy as np
 class ConfigError(ValueError):
     """Invalid configuration or invalid engine usage.
 
-    Raised instead of sys.exit so app code can catch and present the error;
-    the CLI wrapper converts it back to a clean exit with the same message.
+    Raised instead of sys.exit so app code can catch and present the error
+    (the retired CLI wrapper used to convert it back to a clean exit with
+    the same message).
     """
 
 
@@ -1227,8 +1230,8 @@ def write_band_chart(results, target_db, path):
 def run_bands(config, outdir, bands, auto_aim=True, make_png=True, quiet=False):
     """Sweep frequency bands, writing per-band results plus a summary CSV/chart.
 
-    With quiet=True (app use) nothing is printed; the default False keeps the
-    CLI output unchanged, mirroring run().
+    With quiet=True (app use) nothing is printed; the default False keeps
+    the historical console output, mirroring run().
     """
     results = []
     for f in bands:
